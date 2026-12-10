@@ -264,8 +264,6 @@ async def seed_demo_data() -> None:
             whatsapp="+55 11 98877-0000",
             address="Rua das Flores, 300 — Vila Mariana, São Paulo/SP",
             open_hours="Seg a Sex, 08h às 18h",
-            default_duration=30,
-            default_price=180.0,
         ).to_mongo()
     )
     logger.info("Demo data seeded: 3 tutors, 3 pets, %s appointments", len(appointments))

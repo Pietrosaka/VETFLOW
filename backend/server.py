@@ -536,7 +536,7 @@ async def ai_pet_summary(pet_id: str, user: dict = Depends(current_user)):
 class AppointmentBody(BaseModel):
     pet_id: str
     starts_at: str
-    duration_min: int = 30
+    duration_min: int | None = None
     type: str = "consulta"
     status: str = "agendado"
     location_type: str = "clinica"
@@ -984,8 +984,6 @@ class SettingsBody(BaseModel):
     whatsapp: str = ""
     address: str = ""
     open_hours: str = ""
-    default_duration: int = 30
-    default_price: float | None = None
 
 
 @api_router.get("/settings")

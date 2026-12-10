@@ -90,7 +90,7 @@ class AppointmentDoc(BaseDocument):
     pet_id: str
     tutor_id: str
     starts_at: str  # ISO datetime (UTC)
-    duration_min: int = 30
+    duration_min: int | None = None
     type: str = "consulta"  # consulta | retorno | vacina | cirurgia | exame | visita
     status: str = "agendado"  # agendado | confirmado | concluido | cancelado | faltou
     location_type: str = "clinica"  # clinica | domicilio
@@ -206,6 +206,4 @@ class SettingsDoc(BaseDocument):
     whatsapp: str = ""
     address: str = ""
     open_hours: str = ""
-    default_duration: int = 30
-    default_price: float | None = None
     updated_at: str = Field(default_factory=now_iso)

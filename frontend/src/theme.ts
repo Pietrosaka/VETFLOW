@@ -1,4 +1,4 @@
-// Design tokens for this app. Light theme only.Always modify the colors and theme to Dark, Light or Dark and Light according to the design guidelines.
+// Design tokens for the light and dark VetFlow themes..
 //
 // The keys match the "color" block of /app/design_guidelines.json. Fill the
 // values from that file (or from the user's brand colors). Keep every key; do
@@ -26,12 +26,12 @@
 // Never call StyleSheet.create with color values at module level; it cannot
 // follow the scheme.
 //
-// To support dark mode later: add `dark` to `themes` with every key filled.
-// Nothing else changes; the device setting takes over automatically.
+// The active preference is stored by ThemePreferenceProvider.
 // Feel free to add as many new colors as you need to support the design guidelines.
 
 import { useMemo } from "react";
 import { Appearance, StyleSheet, useColorScheme, type ImageStyle, type TextStyle, type ViewStyle } from "react-native";
+import { useThemePreference } from "@/src/theme-preference";
 
 export type ColorScheme = "light" | "dark";
 
@@ -89,7 +89,38 @@ export type ThemeColors = typeof light;
 
 export const defaultScheme = "light" satisfies ColorScheme;
 
-export const themes: { light: ThemeColors; dark?: ThemeColors } = { light };
+const dark: ThemeColors = {
+  surface: "#111A20",
+  onSurface: "#F4F7F5",
+  surfaceSecondary: "#1C2930",
+  onSurfaceSecondary: "#E5ECE9",
+  surfaceTertiary: "#26363E",
+  onSurfaceTertiary: "#C2CECA",
+  surfaceInverse: "#F4F7F5",
+  onSurfaceInverse: "#111A20",
+  muted: "#A4B1AD",
+  brand: "#86B49B",
+  onBrand: "#102018",
+  brandPrimary: "#86B49B",
+  onBrandPrimary: "#102018",
+  brandSecondary: "#A1C7B1",
+  onBrandSecondary: "#15231B",
+  brandTertiary: "#29483A",
+  onBrandTertiary: "#D8EBDF",
+  success: "#5CAB7A",
+  onSuccess: "#0D2115",
+  warning: "#D9A441",
+  onWarning: "#251B08",
+  error: "#E07878",
+  onError: "#2A1010",
+  info: "#70AFCB",
+  onInfo: "#0E2028",
+  border: "#35454D",
+  borderStrong: "#52636A",
+  divider: "#2B3940",
+};
+
+export const themes: { light: ThemeColors; dark: ThemeColors } = { light, dark };
 
 // In-app theme toggle, only after `dark` exists in `themes`. Call
 // setColorScheme("dark"), setColorScheme("light"), or setColorScheme(null) to
@@ -108,8 +139,10 @@ setColorScheme?.(themes.dark ? null : defaultScheme);
 
 export function useTheme(): { scheme: ColorScheme; colors: ThemeColors } {
   const system = useColorScheme();
-  const scheme: ColorScheme = (system === "light" || system === "dark") && themes[system] ? system : defaultScheme;
-  return { scheme, colors: themes[scheme] ?? themes.light };
+  const { preference } = useThemePreference();
+  const systemScheme: ColorScheme = system === "dark" ? "dark" : defaultScheme;
+  const scheme = preference === "system" ? systemScheme : preference;
+  return { scheme, colors: themes[scheme] };
 }
 
 // Themed StyleSheet: returns a hook that builds the sheet from the active
