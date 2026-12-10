@@ -19,7 +19,7 @@ export default function RootLayout() {
           <QueryClientProvider client={queryClient}>
             <AuthProvider>
               <KeyboardProvider>
-                <Stack screenOptions={{ headerShown: false }} />
+                <Stack screenOptions={{ headerShown: false, animation: "fade" }} />
               </KeyboardProvider>
             </AuthProvider>
           </QueryClientProvider>

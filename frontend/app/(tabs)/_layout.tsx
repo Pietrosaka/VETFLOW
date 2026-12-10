@@ -21,6 +21,7 @@ export default function TabsLayout() {
     <Tabs
       screenOptions={{
         headerShown: false,
+        animation: "fade",
         tabBarPosition: desktop ? "left" : "bottom",
         tabBarLabelPosition: desktop ? "beside-icon" : "below-icon",
         tabBarActiveTintColor: colors.brandPrimary,
