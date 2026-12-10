@@ -2,6 +2,8 @@
 
 Aplicativo full-stack para clínica veterinária, com frontend Expo/React Native e API FastAPI/MongoDB.
 
+O app inclui painel, agenda, cadastros e prontuários de pets, tutores, lembretes, financeiro e configurações da clínica.
+
 ## Stack
 
 - Frontend: Expo Router, React Native, React, TanStack Query

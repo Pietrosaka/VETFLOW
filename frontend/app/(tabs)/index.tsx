@@ -1,25 +1,38 @@
 import { useQuery } from "@tanstack/react-query";
 import dayjs from "dayjs";
+import { LinearGradient } from "expo-linear-gradient";
+import { useRouter } from "expo-router";
 import { ActivityIndicator, Pressable, RefreshControl, ScrollView, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
 import { useAuth } from "@/src/auth";
-import { makeStyles } from "@/src/theme";
+import { makeStyles, useTheme } from "@/src/theme";
 
 const brl = (n: number) => n.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 
 export default function Dashboard() {
   const s = useStyles();
+  const { colors } = useTheme();
+  const router = useRouter();
   const { user, logout } = useAuth();
   const { data, isLoading, isError, refetch, isRefetching } = useQuery({ queryKey: ["dashboard"], queryFn: () => api("/dashboard") });
 
   return (
     <SafeAreaView style={s.screen} edges={["top"]}>
-      <View style={s.header}>
-        <Text style={s.hello}>Olá, {user?.name?.split(" ")[0]}</Text>
-        <Pressable testID={"logout-button"} onPress={logout}><Text style={s.link}>Sair</Text></Pressable>
-      </View>
+      <LinearGradient colors={[colors.brandPrimary, colors.info]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={s.hero}>
+        <View style={s.header}>
+          <View>
+            <Text style={s.eyebrow}>VETFLOW · GESTÃO VETERINÁRIA</Text>
+            <Text style={s.hello}>Olá, {user?.name?.split(" ")[0]}</Text>
+          </View>
+          <Pressable testID={"logout-button"} onPress={logout}><Text style={s.link}>Sair</Text></Pressable>
+        </View>
+        <View style={s.shortcuts}>
+          <Pressable onPress={() => router.push("/(tabs)/appointments")} style={s.shortcut}><Text style={s.shortcutText}>+ Agendar consulta</Text></Pressable>
+          <Pressable onPress={() => router.push("/(tabs)/more")} style={s.shortcut}><Text style={s.shortcutText}>Ver módulos</Text></Pressable>
+        </View>
+      </LinearGradient>
       {isLoading ? (
         <ActivityIndicator style={{ marginTop: 48 }} />
       ) : isError ? (
@@ -27,8 +40,11 @@ export default function Dashboard() {
       ) : (
         <ScrollView contentContainerStyle={s.body} refreshControl={<RefreshControl refreshing={isRefetching} onRefresh={() => { refetch(); }} />}>
           <View style={s.stats}>
-            {[["Hoje", data.stats.appointments_today], ["Pets", data.stats.pets], ["Receita do mês", brl(data.stats.month_revenue)]].map(([l, v]) => (
-              <View key={String(l)} style={s.stat}><Text style={s.statV}>{v}</Text><Text style={s.statL}>{l}</Text></View>
+            {[["Hoje", data.stats.appointments_today], ["Pets", data.stats.pets], ["Receita do mês", brl(data.stats.month_revenue)]].map(([l, v], i) => (
+              <View key={String(l)} style={[s.stat, i === 1 && s.statPets, i === 2 && s.statRevenue]}>
+                <Text style={[s.statV, i === 1 && s.statPetsValue, i === 2 && s.statRevenueValue]}>{v}</Text>
+                <Text style={[s.statL, i === 2 && s.statRevenueLabel]}>{l}</Text>
+              </View>
             ))}
           </View>
           <Text style={s.h2}>Atendimentos de hoje</Text>
@@ -60,14 +76,24 @@ export default function Dashboard() {
 
 const useStyles = makeStyles((c) => ({
   screen: { flex: 1, backgroundColor: c.surface },
-  header: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", padding: 16 },
-  hello: { fontSize: 24, fontWeight: "700", color: c.onSurface },
-  link: { color: c.brandPrimary, fontSize: 14, padding: 8 },
+  hero: { padding: 16, paddingTop: 24, paddingBottom: 18, borderBottomLeftRadius: 22, borderBottomRightRadius: 22 },
+  header: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
+  eyebrow: { fontSize: 10, fontWeight: "700", letterSpacing: 1.2, color: c.onBrandPrimary, opacity: 0.8, marginBottom: 5 },
+  hello: { fontSize: 25, fontWeight: "700", color: c.onBrandPrimary },
+  link: { color: c.onBrandPrimary, fontSize: 14, padding: 8 },
+  shortcuts: { flexDirection: "row", gap: 8, marginTop: 18 },
+  shortcut: { backgroundColor: c.brandTertiary, borderWidth: 1, borderColor: c.brandTertiary, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 9 },
+  shortcutText: { color: c.onBrandTertiary, fontSize: 12, fontWeight: "600" },
   body: { padding: 16, gap: 12, paddingBottom: 32 },
   stats: { flexDirection: "row", gap: 8 },
   stat: { flex: 1, backgroundColor: c.surfaceSecondary, borderRadius: 12, padding: 12 },
+  statPets: { backgroundColor: c.brandTertiary },
+  statRevenue: { backgroundColor: c.info },
   statV: { fontSize: 16, fontWeight: "700", color: c.brandPrimary },
+  statPetsValue: { color: c.onBrandTertiary },
+  statRevenueValue: { color: c.onInfo },
   statL: { fontSize: 12, color: c.onSurfaceTertiary },
+  statRevenueLabel: { color: c.onInfo, opacity: 0.9 },
   h2: { fontSize: 16, fontWeight: "600", color: c.onSurface, marginTop: 8 },
   empty: { color: c.onSurfaceTertiary, fontSize: 14 },
   card: { flexDirection: "row", gap: 12, alignItems: "center", backgroundColor: c.surfaceSecondary, borderRadius: 12, padding: 12, borderWidth: 1, borderColor: c.border },
