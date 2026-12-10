@@ -1,0 +1,20 @@
+import { storage } from "@/src/utils/storage";
+
+export const TOKEN_KEY = "auth_token";
+const BACKEND_URL = (process.env.EXPO_PUBLIC_BACKEND_URL || "http://localhost:8001").replace(/\/$/, "");
+const BASE = `${BACKEND_URL}/api`;
+
+export async function api<T = any>(path: string, opts: { method?: string; body?: unknown } = {}): Promise<T> {
+  const token = await storage.secureGet(TOKEN_KEY, "");
+  const res = await fetch(`${BASE}${path}`, {
+    method: opts.method ?? "GET",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(data?.detail ?? "Algo deu errado. Tente de novo.");
+  return data as T;
+}

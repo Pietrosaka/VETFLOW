@@ -1,0 +1,1115 @@
+# VetFlow — FastAPI backend for a solo veterinary practice (pt-BR)
+import asyncio
+import logging
+import os
+import uuid
+from contextlib import suppress
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from bson import ObjectId
+from dotenv import load_dotenv
+from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import Response
+from pydantic import BaseModel
+from pymongo import ASCENDING, IndexModel
+from starlette.middleware.cors import CORSMiddleware
+
+from database import BaseDocument, db, now_iso
+from models import (
+    Address,
+    AppointmentDoc,
+    FinanceDoc,
+    MedicalRecordDoc,
+    MediaItem,
+    PetDoc,
+    PrescriptionDoc,
+    ReminderDoc,
+    SettingsDoc,
+    TreatmentDoc,
+    TutorDoc,
+    UserDoc,
+    VaccinationDoc,
+)
+from push import router as push_router, send_push
+from security import create_session, current_user, file_user, hash_password, verify_password
+from seed import seed_demo_data
+from storage_helper import get_object_async, init_storage_safe, put_object_async
+
+load_dotenv()
+logger = logging.getLogger(__name__)
+SP_TZ = ZoneInfo("America/Sao_Paulo")
+APP_DIR = "vetflow"
+
+INDEXES: dict[str, list[IndexModel]] = {
+    "users": [
+        IndexModel([("email", ASCENDING)], name="email", unique=True),
+        IndexModel([("user_id", ASCENDING)], name="user_id", unique=True),
+    ],
+    "user_sessions": [
+        IndexModel([("session_token", ASCENDING)], name="session_token", unique=True),
+        IndexModel([("expires_at", ASCENDING)], name="expires_at_ttl", expireAfterSeconds=0),
+    ],
+    "tutors": [
+        IndexModel([("owner_id", ASCENDING), ("name", ASCENDING)], name="owner_name"),
+    ],
+    "pets": [
+        IndexModel([("owner_id", ASCENDING), ("name", ASCENDING)], name="owner_name"),
+        IndexModel([("tutor_id", ASCENDING)], name="tutor_id"),
+    ],
+    "appointments": [
+        IndexModel([("owner_id", ASCENDING), ("starts_at", ASCENDING)], name="owner_starts"),
+        IndexModel([("pet_id", ASCENDING)], name="pet_id"),
+    ],
+    "records": [
+        IndexModel([("pet_id", ASCENDING), ("date", -1 if False else ASCENDING)], name="pet_date"),
+    ],
+    "vaccinations": [
+        IndexModel([("pet_id", ASCENDING), ("applied_date", ASCENDING)], name="pet_applied"),
+    ],
+    "treatments": [
+        IndexModel([("pet_id", ASCENDING), ("status", ASCENDING)], name="pet_status"),
+    ],
+    "prescriptions": [
+        IndexModel([("pet_id", ASCENDING), ("date", ASCENDING)], name="pet_date"),
+    ],
+    "reminders": [
+        IndexModel([("owner_id", ASCENDING), ("status", ASCENDING), ("due_date", ASCENDING)], name="owner_status_due"),
+    ],
+    "finances": [
+        IndexModel([("owner_id", ASCENDING), ("date", ASCENDING)], name="owner_date"),
+        IndexModel([("appointment_id", ASCENDING)], name="appointment_id"),
+    ],
+    "media": [
+        IndexModel([("path", ASCENDING)], name="path", unique=True),
+    ],
+    "settings": [
+        IndexModel([("owner_id", ASCENDING)], name="owner_id", unique=True),
+    ],
+}
+
+
+async def ensure_indexes() -> None:
+    for collection, models_ in INDEXES.items():
+        for model in models_:
+            try:
+                await db[collection].create_indexes([model])
+            except Exception as exc:
+                logger.error("ensure_indexes(%s.%s): %s", collection, model.document["name"], exc)
+
+
+app = FastAPI(title="VetFlow API")
+
+
+@app.get("/health", include_in_schema=False)
+@app.head("/health", include_in_schema=False)
+async def health():
+    return {"status": "ok"}
+
+
+app.include_router(push_router)
+
+api_router = APIRouter(prefix="/api")
+
+
+# ---------------------------------------------------------------- helpers ----
+def ser(model: type[BaseDocument], doc: dict | None) -> dict | None:
+    obj = model.from_mongo(doc)
+    return obj.serialized() if obj else None
+
+
+def oid(value: str) -> ObjectId:
+    try:
+        return ObjectId(value)
+    except Exception:
+        raise HTTPException(400, "Identificador inválido")
+
+
+def oids(values: list[str]) -> list[ObjectId]:
+    return [oid(v) for v in values if ObjectId.is_valid(v)]
+
+
+def owner_filter(user: dict, extra: dict | None = None) -> dict:
+    f: dict[str, Any] = {"owner_id": user["user_id"], "deleted_at": None}
+    if extra:
+        f.update(extra)
+    return f
+
+
+async def get_pet_or_404(pet_id: str, user: dict) -> dict:
+    pet = await db.pets.find_one(owner_filter(user, {"_id": oid(pet_id)}))
+    if not pet:
+        raise HTTPException(404, "Paciente não encontrado")
+    return pet
+
+
+def valid_date(value: str | None, field: str) -> str | None:
+    if value in (None, ""):
+        return None
+    try:
+        datetime.fromisoformat(value)
+        return value
+    except ValueError:
+        raise HTTPException(400, f"Data inválida em {field}")
+
+
+def fmt_sp(iso: str, fmt: str = "%d/%m %H:%M") -> str:
+    try:
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(SP_TZ).strftime(fmt)
+    except Exception:
+        return iso[:16]
+
+
+async def join_appointment(a: dict) -> dict:
+    pet = await db.pets.find_one({"_id": oid(a["pet_id"])}, {"_id": 0, "name": 1, "species": 1, "photo_path": 1})
+    tutor = await db.tutors.find_one({"_id": oid(a["tutor_id"])}, {"_id": 0, "name": 1, "phone": 1})
+    item = ser(AppointmentDoc, a)
+    item["pet_name"] = (pet or {}).get("name", "")
+    item["pet_species"] = (pet or {}).get("species", "")
+    item["pet_photo_path"] = (pet or {}).get("photo_path")
+    item["tutor_name"] = (tutor or {}).get("name", "")
+    item["tutor_phone"] = (tutor or {}).get("phone", "")
+    return item
+
+
+# ------------------------------------------------------------------- auth ----
+class EmailRegisterBody(BaseModel):
+    name: str
+    email: str
+    password: str
+
+
+class EmailLoginBody(BaseModel):
+    email: str
+    password: str
+
+
+class GoogleSessionBody(BaseModel):
+    session_id: str
+
+
+@api_router.post("/auth/register", status_code=201)
+async def auth_register(body: EmailRegisterBody):
+    email = body.email.strip().lower()
+    if len(body.password) < 6:
+        raise HTTPException(400, "A senha precisa ter pelo menos 6 caracteres")
+    if await db.users.find_one({"email": email}):
+        raise HTTPException(409, "Este e-mail já possui conta. Faça login.")
+    user = UserDoc(
+        user_id=f"user_{uuid.uuid4().hex[:12]}",
+        email=email,
+        name=body.name.strip() or "Veterinário(a)",
+        password_hash=hash_password(body.password),
+        role="vet",
+    )
+    await db.users.insert_one(user.to_mongo())
+    token = await create_session(user.user_id)
+    safe_user = user.serialized()
+    safe_user.pop("password_hash", None)
+    return {"session_token": token, "user": safe_user}
+
+
+@api_router.post("/auth/login")
+async def auth_login(body: EmailLoginBody):
+    email = body.email.strip().lower()
+    user_doc = await db.users.find_one({"email": email})
+    if not user_doc or not verify_password(body.password, user_doc.get("password_hash")):
+        raise HTTPException(401, "E-mail ou senha incorretos")
+    token = await create_session(user_doc["user_id"])
+    user = UserDoc.from_mongo(user_doc)
+    user.password_hash = None
+    return {"session_token": token, "user": user.serialized()}
+
+
+@api_router.post("/auth/session")
+async def auth_google_session(body: GoogleSessionBody):
+    import httpx
+
+    async with httpx.AsyncClient(timeout=12) as client:
+        resp = await client.post(
+            "https://api.emergent.sh/auth/v1/env/oauth/session-data",
+            headers={"X-Session-ID": body.session_id},
+        )
+    if resp.status_code != 200:
+        raise HTTPException(401, "Sessão do Google inválida ou expirada")
+    data = resp.json()
+    email = data.get("email", "").lower()
+    if not email:
+        raise HTTPException(401, "Não foi possível obter o e-mail da conta Google")
+    existing = await db.users.find_one({"email": email})
+    if existing:
+        user_id = existing["user_id"]
+        await db.users.update_one(
+            {"user_id": user_id},
+            {"$set": {"name": data.get("name") or existing.get("name", ""), "picture": data.get("picture")}},
+        )
+    else:
+        user = UserDoc(
+            user_id=f"user_{uuid.uuid4().hex[:12]}",
+            email=email,
+            name=data.get("name") or "Veterinário(a)",
+            picture=data.get("picture"),
+            role="vet",
+        )
+        await db.users.insert_one(user.to_mongo())
+        user_id = user.user_id
+    token = data.get("session_token")
+    await db.user_sessions.insert_one(
+        {
+            "session_token": token,
+            "user_id": user_id,
+            "expires_at": datetime.now(timezone.utc) + timedelta(days=7),
+            "created_at": now_iso(),
+        }
+    )
+    user_doc = await db.users.find_one({"user_id": user_id})
+    user_doc.pop("_id", None)
+    user_doc.pop("password_hash", None)
+    return {"session_token": token, "user": user_doc}
+
+
+@api_router.get("/auth/me")
+async def auth_me(user: dict = Depends(current_user)):
+    return {"user": user}
+
+
+@api_router.post("/auth/logout")
+async def auth_logout(request: Request, user: dict = Depends(current_user)):
+    # Remove only the caller's own session token (explicit logout action).
+    header = request.headers.get("Authorization", "")
+    token = header[7:].strip() if header.startswith("Bearer ") else ""
+    if token:
+        await db.user_sessions.delete_one({"session_token": token})
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- tutors ----
+class TutorBody(BaseModel):
+    name: str
+    phone: str = ""
+    email: str | None = None
+    address: Address | None = None
+    lat: float | None = None
+    lng: float | None = None
+    notes: str | None = None
+
+
+@api_router.get("/tutors")
+async def list_tutors(search: str | None = None, user: dict = Depends(current_user)):
+    query = owner_filter(user)
+    if search:
+        query["name"] = {"$regex": search.strip(), "$options": "i"}
+    docs = await db.tutors.find(query).sort("name", 1).to_list(500)
+    pet_counts: dict[str, int] = {}
+    async for p in db.pets.find(owner_filter(user), {"tutor_id": 1}):
+        pet_counts[p["tutor_id"]] = pet_counts.get(p["tutor_id"], 0) + 1
+    out = []
+    for d in docs:
+        item = ser(TutorDoc, d)
+        item["pet_count"] = pet_counts.get(item["id"], 0)
+        out.append(item)
+    return out
+
+
+@api_router.post("/tutors", status_code=201)
+async def create_tutor(body: TutorBody, user: dict = Depends(current_user)):
+    tutor = TutorDoc(owner_id=user["user_id"], **body.model_dump(exclude_none=True))
+    await db.tutors.insert_one(tutor.to_mongo())
+    return ser(TutorDoc, await db.tutors.find_one({"_id": oid(tutor.id)}))
+
+
+@api_router.get("/tutors/{tutor_id}")
+async def get_tutor(tutor_id: str, user: dict = Depends(current_user)):
+    tutor = await db.tutors.find_one(owner_filter(user, {"_id": oid(tutor_id)}))
+    if not tutor:
+        raise HTTPException(404, "Tutor não encontrado")
+    pets = await db.pets.find(owner_filter(user, {"tutor_id": tutor_id})).sort("name", 1).to_list(100)
+    return {"tutor": ser(TutorDoc, tutor), "pets": [ser(PetDoc, p) for p in pets]}
+
+
+@api_router.put("/tutors/{tutor_id}")
+async def update_tutor(tutor_id: str, body: TutorBody, user: dict = Depends(current_user)):
+    update = body.model_dump(exclude_none=True)
+    result = await db.tutors.update_one(owner_filter(user, {"_id": oid(tutor_id)}), {"$set": update})
+    if not result.matched_count:
+        raise HTTPException(404, "Tutor não encontrado")
+    return ser(TutorDoc, await db.tutors.find_one({"_id": oid(tutor_id)}))
+
+
+@api_router.delete("/tutors/{tutor_id}")
+async def delete_tutor(tutor_id: str, user: dict = Depends(current_user)):
+    result = await db.tutors.update_one(owner_filter(user, {"_id": oid(tutor_id)}), {"$set": {"deleted_at": now_iso()}})
+    if not result.matched_count:
+        raise HTTPException(404, "Tutor não encontrado")
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------- pets ----
+class PetBody(BaseModel):
+    tutor_id: str
+    name: str
+    species: str = "cao"
+    breed: str | None = None
+    sex: str | None = None
+    birth_date: str | None = None
+    weight: float | None = None
+    color: str | None = None
+    microchip: str | None = None
+    castrated: bool | None = None
+    photo_path: str | None = None
+    notes: str | None = None
+
+
+class MediaBody(BaseModel):
+    path: str
+    type: str = "photo"
+
+
+@api_router.get("/pets")
+async def list_pets(search: str | None = None, species: str | None = None, user: dict = Depends(current_user)):
+    query = owner_filter(user)
+    if search:
+        query["name"] = {"$regex": search.strip(), "$options": "i"}
+    if species and species != "todos":
+        query["species"] = species
+    pets = await db.pets.find(query).sort("name", 1).to_list(500)
+    tutor_ids = {p["tutor_id"] for p in pets if ObjectId.is_valid(p["tutor_id"])}
+    tutors = {str(t["_id"]): t["name"] async for t in db.tutors.find({"_id": {"$in": oids(list(tutor_ids))}}, {"name": 1})}
+    out = []
+    for p in pets:
+        item = ser(PetDoc, p)
+        item["tutor_name"] = tutors.get(p["tutor_id"], "")
+        out.append(item)
+    return out
+
+
+@api_router.post("/pets", status_code=201)
+async def create_pet(body: PetBody, user: dict = Depends(current_user)):
+    if not await db.tutors.find_one(owner_filter(user, {"_id": oid(body.tutor_id)})):
+        raise HTTPException(404, "Tutor não encontrado")
+    pet = PetDoc(owner_id=user["user_id"], **body.model_dump(exclude_none=True))
+    await db.pets.insert_one(pet.to_mongo())
+    return ser(PetDoc, await db.pets.find_one({"_id": oid(pet.id)}))
+
+
+@api_router.get("/pets/{pet_id}/full")
+async def get_pet_full(pet_id: str, user: dict = Depends(current_user)):
+    pet = await db.pets.find_one(owner_filter(user, {"_id": oid(pet_id)}))
+    if not pet:
+        raise HTTPException(404, "Paciente não encontrado")
+    tutor = await db.tutors.find_one({"_id": oid(pet["tutor_id"])})
+    records = await db.records.find({"pet_id": pet_id, "deleted_at": None}).sort("date", -1).to_list(200)
+    vaccinations = await db.vaccinations.find({"pet_id": pet_id, "deleted_at": None}).sort("applied_date", -1).to_list(100)
+    treatments = await db.treatments.find({"pet_id": pet_id, "deleted_at": None}).sort("start_date", -1).to_list(100)
+    prescriptions = await db.prescriptions.find({"pet_id": pet_id, "deleted_at": None}).sort("date", -1).to_list(100)
+    return {
+        "pet": ser(PetDoc, pet),
+        "tutor": ser(TutorDoc, tutor),
+        "records": [ser(MedicalRecordDoc, r) for r in records],
+        "vaccinations": [ser(VaccinationDoc, v) for v in vaccinations],
+        "treatments": [ser(TreatmentDoc, t) for t in treatments],
+        "prescriptions": [ser(PrescriptionDoc, p) for p in prescriptions],
+    }
+
+
+@api_router.put("/pets/{pet_id}")
+async def update_pet(pet_id: str, body: PetBody, user: dict = Depends(current_user)):
+    update = body.model_dump(exclude_none=True)
+    result = await db.pets.update_one(owner_filter(user, {"_id": oid(pet_id)}), {"$set": update})
+    if not result.matched_count:
+        raise HTTPException(404, "Paciente não encontrado")
+    return ser(PetDoc, await db.pets.find_one({"_id": oid(pet_id)}))
+
+
+@api_router.post("/pets/{pet_id}/media")
+async def attach_pet_media(pet_id: str, body: MediaBody, user: dict = Depends(current_user)):
+    item = MediaItem(path=body.path, type=body.type)
+    result = await db.pets.update_one(owner_filter(user, {"_id": oid(pet_id)}), {"$push": {"media": item.model_dump()}})
+    if not result.matched_count:
+        raise HTTPException(404, "Paciente não encontrado")
+    return {"ok": True}
+
+
+@api_router.delete("/pets/{pet_id}")
+async def delete_pet(pet_id: str, user: dict = Depends(current_user)):
+    result = await db.pets.update_one(owner_filter(user, {"_id": oid(pet_id)}), {"$set": {"deleted_at": now_iso()}})
+    if not result.matched_count:
+        raise HTTPException(404, "Paciente não encontrado")
+    return {"ok": True}
+
+
+# ----------------------------------------------------------- AI summary ----
+@api_router.post("/pets/{pet_id}/summary")
+async def ai_pet_summary(pet_id: str, user: dict = Depends(current_user)):
+    pet = await get_pet_or_404(pet_id, user)
+    records = await db.records.find({"pet_id": pet_id, "deleted_at": None}).sort("date", -1).to_list(20)
+    vaccinations = await db.vaccinations.find({"pet_id": pet_id, "deleted_at": None}).sort("applied_date", -1).to_list(20)
+    treatments = await db.treatments.find({"pet_id": pet_id, "deleted_at": None}).sort("start_date", -1).to_list(20)
+
+    def fmt_line(d: str) -> str:
+        try:
+            dt = datetime.fromisoformat(d)
+            return dt.strftime("%d/%m/%Y")
+        except Exception:
+            return d
+
+    history: list[str] = []
+    for r in records:
+        line = f"Consulta {fmt_line(r['date'])}: queixa '{r['chief_complaint']}'"
+        if r.get("diagnosis"):
+            line += f"; diagnóstico: {r['diagnosis']}"
+        if r.get("progress"):
+            line += f"; evolução: {r['progress']}"
+        vitals = []
+        if r.get("weight"):
+            vitals.append(f"peso {r['weight']}kg")
+        if r.get("temp"):
+            vitals.append(f"T {r['temp']}°C")
+        if r.get("heart_rate"):
+            vitals.append(f"FC {r['heart_rate']}bpm")
+        if vitals:
+            line += " (" + ", ".join(vitals) + ")"
+        history.append(line)
+    for v in vaccinations:
+        line = f"Vacina {v['vaccine_name']} em {fmt_line(v['applied_date'])}"
+        if v.get("next_due_date"):
+            line += f"; reforço previsto para {fmt_line(v['next_due_date'])}"
+        history.append(line)
+    for t in treatments:
+        meds = "; ".join(f"{m.get('name', '')} {m.get('dose', '')} {m.get('frequency', '')}".strip() for m in t.get("medications", []))
+        line = f"Tratamento '{t['name']}' ({t['status']}, início {fmt_line(t['start_date'])})"
+        if meds:
+            line += f": {meds}"
+        history.append(line)
+
+    tutor = await db.tutors.find_one({"_id": oid(pet["tutor_id"])}, {"name": 1})
+    pet_info = f"{pet['name']} ({pet['species']}"
+    if pet.get("breed"):
+        pet_info += f", {pet['breed']}"
+    if pet.get("birth_date"):
+        pet_info += f", nascido em {fmt_line(pet['birth_date'])}"
+    pet_info += f", tutor {(tutor or {}).get('name', 'não informado')})"
+
+    prompt = (
+        f"Gere um resumo clínico do paciente {pet_info} com base no histórico abaixo.\n\n"
+        "HISTÓRICO:\n" + ("\n".join(history) if history else "Nenhum registro clínico ainda.") + "\n\n"
+        "Escreva em português do Brasil, em no máximo 3 parágrafos curtos e claros, "
+        "sem usar markdown ou títulos. Cubra: panorama geral de saúde, condições "
+        "recorrentes ou em tratamento, vacinas e cuidados recomendados. "
+        "Se não houver registros, diga de forma acolhedora que ainda não há histórico clínico."
+    )
+
+    api_key = os.environ.get("EMERGENT_LLM_KEY", "")
+    if not api_key:
+        raise HTTPException(503, "Recurso de IA não configurado neste ambiente")
+    try:
+        from emergentintegrations.llm.chat import LlmChat, StreamDone, TextDelta, UserMessage
+
+        chat = LlmChat(
+            api_key=api_key,
+            session_id=f"vetflow-summary-{pet_id}",
+            system_message="Você é um assistente veterinário que escreve resumos clínicos claros, objetivos e acolhedores em português do Brasil.",
+        ).with_model("openai", "gpt-5.4")
+        text = ""
+        async for event in chat.stream_message(UserMessage(text=prompt)):
+            if isinstance(event, TextDelta):
+                text += event.content
+            elif isinstance(event, StreamDone):
+                break
+        text = text.strip() or "Não foi possível gerar o resumo agora. Tente novamente."
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("AI summary failed: %s", exc)
+        raise HTTPException(502, "Não foi possível gerar o resumo agora. Verifique a conexão e tente novamente.")
+
+    await db.pets.update_one({"_id": oid(pet_id)}, {"$set": {"summary": text, "summary_at": now_iso()}})
+    return {"summary": text, "generated_at": now_iso()}
+
+
+# ---------------------------------------------------------- appointments ----
+class AppointmentBody(BaseModel):
+    pet_id: str
+    starts_at: str
+    duration_min: int = 30
+    type: str = "consulta"
+    status: str = "agendado"
+    location_type: str = "clinica"
+    address: str | None = None
+    lat: float | None = None
+    lng: float | None = None
+    notes: str | None = None
+    price: float | None = None
+    payment_status: str | None = None
+
+
+@api_router.get("/appointments")
+async def list_appointments(
+    user: dict = Depends(current_user),
+    from_date: str | None = None,
+    to_date: str | None = None,
+    status: str | None = None,
+    pet_id: str | None = None,
+    limit: int = Query(200, ge=1, le=500),
+):
+    query = owner_filter(user)
+    if from_date:
+        query["starts_at"] = {"$gte": from_date}
+    if to_date:
+        query.setdefault("starts_at", {})["$lte"] = to_date
+    if status:
+        query["status"] = status
+    if pet_id:
+        query["pet_id"] = pet_id
+    docs = await db.appointments.find(query).sort("starts_at", 1).limit(limit).to_list(limit)
+    return [await join_appointment(a) for a in docs]
+
+
+@api_router.post("/appointments", status_code=201)
+async def create_appointment(body: AppointmentBody, user: dict = Depends(current_user)):
+    pet = await get_pet_or_404(body.pet_id, user)
+    valid_date(body.starts_at, "data/hora")
+    appointment = AppointmentDoc(owner_id=user["user_id"], tutor_id=pet["tutor_id"], **body.model_dump(exclude_none=True))
+    await db.appointments.insert_one(appointment.to_mongo())
+    item = await join_appointment(await db.appointments.find_one({"_id": oid(appointment.id)}))
+    try:
+        await send_push(
+            recipients=[user["user_id"]],
+            data={
+                "title": "Nova consulta agendada",
+                "message": f"{item['pet_name']} · {fmt_sp(body.starts_at)}",
+                "action_url": f"/appointment/{item['id']}",
+            },
+            idempotency_key=f"appt-created-{item['id']}",
+        )
+    except Exception as exc:
+        logger.warning("Push failed (non-blocking): %s", exc)
+    return item
+
+
+@api_router.get("/appointments/{appointment_id}")
+async def get_appointment(appointment_id: str, user: dict = Depends(current_user)):
+    a = await db.appointments.find_one(owner_filter(user, {"_id": oid(appointment_id)}))
+    if not a:
+        raise HTTPException(404, "Atendimento não encontrado")
+    return await join_appointment(a)
+
+
+@api_router.put("/appointments/{appointment_id}")
+async def update_appointment(appointment_id: str, body: AppointmentBody, user: dict = Depends(current_user)):
+    current = await db.appointments.find_one(owner_filter(user, {"_id": oid(appointment_id)}))
+    if not current:
+        raise HTTPException(404, "Atendimento não encontrado")
+    valid_date(body.starts_at, "data/hora")
+    await db.appointments.update_one({"_id": current["_id"]}, {"$set": body.model_dump(exclude_none=True)})
+    updated = await db.appointments.find_one({"_id": current["_id"]})
+    item = await join_appointment(updated)
+
+    # When concluding an appointment with a price, make sure it lands in the ledger.
+    if body.status == "concluido" and body.price and body.price > 0:
+        already = await db.finances.find_one({"appointment_id": appointment_id, "deleted_at": None})
+        if not already:
+            finance = FinanceDoc(
+                owner_id=user["user_id"], date=now_iso(),
+                description=f"Atendimento — {item['pet_name']}", amount=body.price,
+                type="receita", status="pendente", appointment_id=appointment_id,
+                pet_id=current["pet_id"], tutor_id=current["tutor_id"],
+            )
+            await db.finances.insert_one(finance.to_mongo())
+
+    if body.status and body.status != current.get("status"):
+        try:
+            await send_push(
+                recipients=[user["user_id"]],
+                data={
+                    "title": "Atendimento atualizado",
+                    "message": f"{item['pet_name']}: {body.status}",
+                    "action_url": f"/appointment/{appointment_id}",
+                },
+                idempotency_key=f"appt-status-{appointment_id}-{body.status}",
+            )
+        except Exception as exc:
+            logger.warning("Push failed (non-blocking): %s", exc)
+    return item
+
+
+@api_router.delete("/appointments/{appointment_id}")
+async def delete_appointment(appointment_id: str, user: dict = Depends(current_user)):
+    result = await db.appointments.update_one(
+        owner_filter(user, {"_id": oid(appointment_id)}),
+        {"$set": {"deleted_at": now_iso(), "status": "cancelado"}},
+    )
+    if not result.matched_count:
+        raise HTTPException(404, "Atendimento não encontrado")
+    return {"ok": True}
+
+
+# ------------------------------------------------------ clinical records ----
+class RecordBody(BaseModel):
+    pet_id: str
+    appointment_id: str | None = None
+    date: str
+    chief_complaint: str
+    anamnesis: str | None = None
+    weight: float | None = None
+    temp: float | None = None
+    heart_rate: int | None = None
+    diagnosis: str | None = None
+    progress: str | None = None
+
+
+@api_router.post("/records", status_code=201)
+async def create_record(body: RecordBody, user: dict = Depends(current_user)):
+    await get_pet_or_404(body.pet_id, user)
+    valid_date(body.date, "data")
+    record = MedicalRecordDoc(owner_id=user["user_id"], **body.model_dump(exclude_none=True))
+    await db.records.insert_one(record.to_mongo())
+    update: dict = {"$set": {"summary": None}}
+    if body.weight:
+        update["$set"]["weight"] = body.weight
+    await db.pets.update_one({"_id": oid(body.pet_id)}, update)
+    return ser(MedicalRecordDoc, await db.records.find_one({"_id": oid(record.id)}))
+
+
+@api_router.put("/records/{record_id}")
+async def update_record(record_id: str, body: RecordBody, user: dict = Depends(current_user)):
+    result = await db.records.update_one(owner_filter(user, {"_id": oid(record_id)}), {"$set": body.model_dump(exclude_none=True)})
+    if not result.matched_count:
+        raise HTTPException(404, "Registro não encontrado")
+    await db.pets.update_one({"_id": oid(body.pet_id)}, {"$set": {"summary": None}})
+    return ser(MedicalRecordDoc, await db.records.find_one({"_id": oid(record_id)}))
+
+
+@api_router.delete("/records/{record_id}")
+async def delete_record(record_id: str, user: dict = Depends(current_user)):
+    result = await db.records.update_one(owner_filter(user, {"_id": oid(record_id)}), {"$set": {"deleted_at": now_iso()}})
+    if not result.matched_count:
+        raise HTTPException(404, "Registro não encontrado")
+    return {"ok": True}
+
+
+# ------------------------------------------------------------- vaccines ----
+class VaccinationBody(BaseModel):
+    pet_id: str
+    vaccine_name: str
+    applied_date: str
+    next_due_date: str | None = None
+    batch: str | None = None
+    vet: str | None = None
+    notes: str | None = None
+
+
+@api_router.post("/vaccinations", status_code=201)
+async def create_vaccination(body: VaccinationBody, user: dict = Depends(current_user)):
+    pet = await get_pet_or_404(body.pet_id, user)
+    valid_date(body.applied_date, "data de aplicação")
+    vaccination = VaccinationDoc(owner_id=user["user_id"], **body.model_dump(exclude_none=True))
+    await db.vaccinations.insert_one(vaccination.to_mongo())
+    reminder_created = False
+    if body.next_due_date:
+        due = body.next_due_date if len(body.next_due_date) > 10 else body.next_due_date + "T12:00:00+00:00"
+        title = f"Reforço: {body.vaccine_name}"
+        if not await db.reminders.find_one(owner_filter(user, {"pet_id": body.pet_id, "title": title})):
+            reminder = ReminderDoc(owner_id=user["user_id"], pet_id=body.pet_id, title=title, due_date=due, type="vacina")
+            await db.reminders.insert_one(reminder.to_mongo())
+            reminder_created = True
+    try:
+        await send_push(
+            recipients=[user["user_id"]],
+            data={
+                "title": "Vacina registrada",
+                "message": f"{pet['name']} recebeu {body.vaccine_name}" + (f". Reforço em {body.next_due_date[:10]}" if body.next_due_date else ""),
+            },
+            idempotency_key=f"vacc-{vaccination.id}",
+        )
+    except Exception as exc:
+        logger.warning("Push failed (non-blocking): %s", exc)
+    out = ser(VaccinationDoc, await db.vaccinations.find_one({"_id": oid(vaccination.id)}))
+    out["reminder_created"] = reminder_created
+    return out
+
+
+@api_router.put("/vaccinations/{vaccination_id}")
+async def update_vaccination(vaccination_id: str, body: VaccinationBody, user: dict = Depends(current_user)):
+    result = await db.vaccinations.update_one(owner_filter(user, {"_id": oid(vaccination_id)}), {"$set": body.model_dump(exclude_none=True)})
+    if not result.matched_count:
+        raise HTTPException(404, "Vacina não encontrada")
+    return ser(VaccinationDoc, await db.vaccinations.find_one({"_id": oid(vaccination_id)}))
+
+
+@api_router.delete("/vaccinations/{vaccination_id}")
+async def delete_vaccination(vaccination_id: str, user: dict = Depends(current_user)):
+    result = await db.vaccinations.update_one(owner_filter(user, {"_id": oid(vaccination_id)}), {"$set": {"deleted_at": now_iso()}})
+    if not result.matched_count:
+        raise HTTPException(404, "Vacina não encontrada")
+    return {"ok": True}
+
+
+# ------------------------------------------------------------ treatments ----
+class TreatmentBody(BaseModel):
+    pet_id: str
+    name: str
+    diagnosis: str | None = None
+    medications: list[dict] = []
+    start_date: str
+    end_date: str | None = None
+    status: str = "ativo"
+    notes: str | None = None
+
+
+@api_router.post("/treatments", status_code=201)
+async def create_treatment(body: TreatmentBody, user: dict = Depends(current_user)):
+    await get_pet_or_404(body.pet_id, user)
+    valid_date(body.start_date, "data de início")
+    treatment = TreatmentDoc(owner_id=user["user_id"], **body.model_dump(exclude_none=True))
+    await db.treatments.insert_one(treatment.to_mongo())
+    return ser(TreatmentDoc, await db.treatments.find_one({"_id": oid(treatment.id)}))
+
+
+@api_router.put("/treatments/{treatment_id}")
+async def update_treatment(treatment_id: str, body: TreatmentBody, user: dict = Depends(current_user)):
+    result = await db.treatments.update_one(owner_filter(user, {"_id": oid(treatment_id)}), {"$set": body.model_dump(exclude_none=True)})
+    if not result.matched_count:
+        raise HTTPException(404, "Tratamento não encontrado")
+    return ser(TreatmentDoc, await db.treatments.find_one({"_id": oid(treatment_id)}))
+
+
+@api_router.delete("/treatments/{treatment_id}")
+async def delete_treatment(treatment_id: str, user: dict = Depends(current_user)):
+    result = await db.treatments.update_one(owner_filter(user, {"_id": oid(treatment_id)}), {"$set": {"deleted_at": now_iso()}})
+    if not result.matched_count:
+        raise HTTPException(404, "Tratamento não encontrado")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------- prescriptions ----
+class PrescriptionBody(BaseModel):
+    pet_id: str
+    date: str
+    items: list[dict] = []
+    observations: str | None = None
+
+
+@api_router.post("/prescriptions", status_code=201)
+async def create_prescription(body: PrescriptionBody, user: dict = Depends(current_user)):
+    pet = await get_pet_or_404(body.pet_id, user)
+    valid_date(body.date, "data")
+    prescription = PrescriptionDoc(owner_id=user["user_id"], **body.model_dump(exclude_none=True))
+    await db.prescriptions.insert_one(prescription.to_mongo())
+    try:
+        await send_push(
+            recipients=[user["user_id"]],
+            data={"title": "Receita emitida", "message": f"Nova receita para {pet['name']} com {len(body.items)} medicamento(s)."},
+            idempotency_key=f"rx-{prescription.id}",
+        )
+    except Exception as exc:
+        logger.warning("Push failed (non-blocking): %s", exc)
+    return ser(PrescriptionDoc, await db.prescriptions.find_one({"_id": oid(prescription.id)}))
+
+
+@api_router.delete("/prescriptions/{prescription_id}")
+async def delete_prescription(prescription_id: str, user: dict = Depends(current_user)):
+    result = await db.prescriptions.update_one(owner_filter(user, {"_id": oid(prescription_id)}), {"$set": {"deleted_at": now_iso()}})
+    if not result.matched_count:
+        raise HTTPException(404, "Receita não encontrada")
+    return {"ok": True}
+
+
+# -------------------------------------------------------------- reminders ----
+class ReminderBody(BaseModel):
+    pet_id: str | None = None
+    title: str
+    description: str | None = None
+    due_date: str
+    type: str = "outro"
+    status: str = "pendente"
+
+
+async def join_reminder(d: dict) -> dict:
+    item = ser(ReminderDoc, d)
+    item["pet_name"] = ""
+    if d.get("pet_id") and ObjectId.is_valid(d["pet_id"]):
+        pet = await db.pets.find_one({"_id": oid(d["pet_id"])}, {"name": 1})
+        item["pet_name"] = (pet or {}).get("name", "")
+    return item
+
+
+@api_router.get("/reminders")
+async def list_reminders(status: str | None = None, user: dict = Depends(current_user)):
+    query = owner_filter(user)
+    if status:
+        query["status"] = status
+    docs = await db.reminders.find(query).sort("due_date", 1).to_list(300)
+    return [await join_reminder(d) for d in docs]
+
+
+@api_router.post("/reminders", status_code=201)
+async def create_reminder(body: ReminderBody, user: dict = Depends(current_user)):
+    valid_date(body.due_date, "data do lembrete")
+    reminder = ReminderDoc(owner_id=user["user_id"], **body.model_dump(exclude_none=True))
+    await db.reminders.insert_one(reminder.to_mongo())
+    try:
+        await send_push(
+            recipients=[user["user_id"]],
+            data={"title": "Novo lembrete", "message": f"{body.title} · {fmt_sp(body.due_date, '%d/%m')}"},
+            idempotency_key=f"rem-{reminder.id}",
+        )
+    except Exception as exc:
+        logger.warning("Push failed (non-blocking): %s", exc)
+    return ser(ReminderDoc, await db.reminders.find_one({"_id": oid(reminder.id)}))
+
+
+@api_router.put("/reminders/{reminder_id}")
+async def update_reminder(reminder_id: str, body: ReminderBody, user: dict = Depends(current_user)):
+    result = await db.reminders.update_one(owner_filter(user, {"_id": oid(reminder_id)}), {"$set": body.model_dump(exclude_none=True)})
+    if not result.matched_count:
+        raise HTTPException(404, "Lembrete não encontrado")
+    return ser(ReminderDoc, await db.reminders.find_one({"_id": oid(reminder_id)}))
+
+
+@api_router.post("/reminders/{reminder_id}/complete")
+async def complete_reminder(reminder_id: str, user: dict = Depends(current_user)):
+    result = await db.reminders.update_one(owner_filter(user, {"_id": oid(reminder_id)}), {"$set": {"status": "concluido"}})
+    if not result.matched_count:
+        raise HTTPException(404, "Lembrete não encontrado")
+    return {"ok": True}
+
+
+@api_router.delete("/reminders/{reminder_id}")
+async def delete_reminder(reminder_id: str, user: dict = Depends(current_user)):
+    result = await db.reminders.update_one(owner_filter(user, {"_id": oid(reminder_id)}), {"$set": {"deleted_at": now_iso()}})
+    if not result.matched_count:
+        raise HTTPException(404, "Lembrete não encontrado")
+    return {"ok": True}
+
+
+# -------------------------------------------------------------- finances ----
+class FinanceBody(BaseModel):
+    date: str
+    description: str
+    amount: float
+    type: str = "receita"
+    payment_method: str | None = None
+    status: str = "pago"
+    appointment_id: str | None = None
+    pet_id: str | None = None
+    tutor_id: str | None = None
+
+
+@api_router.get("/finances")
+async def list_finances(user: dict = Depends(current_user), from_date: str | None = None, to_date: str | None = None):
+    query = owner_filter(user)
+    if from_date:
+        query["date"] = {"$gte": from_date}
+    if to_date:
+        query.setdefault("date", {})["$lte"] = to_date
+    docs = await db.finances.find(query).sort("date", -1).to_list(500)
+    return [ser(FinanceDoc, f) for f in docs]
+
+
+@api_router.post("/finances", status_code=201)
+async def create_finance(body: FinanceBody, user: dict = Depends(current_user)):
+    valid_date(body.date, "data")
+    finance = FinanceDoc(owner_id=user["user_id"], **body.model_dump(exclude_none=True))
+    await db.finances.insert_one(finance.to_mongo())
+    return ser(FinanceDoc, await db.finances.find_one({"_id": oid(finance.id)}))
+
+
+@api_router.put("/finances/{finance_id}")
+async def update_finance(finance_id: str, body: FinanceBody, user: dict = Depends(current_user)):
+    result = await db.finances.update_one(owner_filter(user, {"_id": oid(finance_id)}), {"$set": body.model_dump(exclude_none=True)})
+    if not result.matched_count:
+        raise HTTPException(404, "Lançamento não encontrado")
+    return ser(FinanceDoc, await db.finances.find_one({"_id": oid(finance_id)}))
+
+
+@api_router.delete("/finances/{finance_id}")
+async def delete_finance(finance_id: str, user: dict = Depends(current_user)):
+    result = await db.finances.update_one(owner_filter(user, {"_id": oid(finance_id)}), {"$set": {"deleted_at": now_iso()}})
+    if not result.matched_count:
+        raise HTTPException(404, "Lançamento não encontrado")
+    return {"ok": True}
+
+
+# --------------------------------------------- dashboard + admin settings ----
+@api_router.get("/dashboard")
+async def dashboard(user: dict = Depends(current_user)):
+    now_sp = datetime.now(SP_TZ)
+    day_start = now_sp.replace(hour=0, minute=0, second=0, microsecond=0)
+    bounds = day_start.astimezone(timezone.utc).isoformat()
+    next_bound = (day_start + timedelta(days=1)).astimezone(timezone.utc).isoformat()
+
+    today_apps = await db.appointments.find(
+        owner_filter(user, {"starts_at": {"$gte": bounds, "$lt": next_bound}})
+    ).sort("starts_at", 1).to_list(50)
+    today_out = [await join_appointment(a) for a in today_apps]
+
+    reminders = await db.reminders.find(owner_filter(user, {"status": "pendente"})).sort("due_date", 1).to_list(6)
+    reminder_count = await db.reminders.count_documents(owner_filter(user, {"status": "pendente"}))
+
+    month_start = now_sp.replace(day=1, hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
+    totals = {t["_id"]: t["total"] async for t in db.finances.aggregate([
+        {"$match": owner_filter(user, {"date": {"$gte": month_start}})},
+        {"$group": {"_id": "$type", "total": {"$sum": "$amount"}}},
+    ])}
+    pending_pay = await db.finances.aggregate([
+        {"$match": owner_filter(user, {"type": "receita", "status": "pendente"})},
+        {"$group": {"_id": None, "total": {"$sum": "$amount"}}},
+    ]).to_list(1)
+
+    return {
+        "today_appointments": today_out,
+        "pending_reminders": [await join_reminder(r) for r in reminders],
+        "pending_reminders_count": reminder_count,
+        "stats": {
+            "pets": await db.pets.count_documents(owner_filter(user)),
+            "tutors": await db.tutors.count_documents(owner_filter(user)),
+            "appointments_today": len(today_out),
+            "month_revenue": round(totals.get("receita", 0), 2),
+            "month_expenses": round(totals.get("despesa", 0), 2),
+            "pending_payments": round(pending_pay[0]["total"], 2) if pending_pay else 0,
+        },
+    }
+
+
+class SettingsBody(BaseModel):
+    clinic_name: str = ""
+    vet_name: str = ""
+    phone: str = ""
+    whatsapp: str = ""
+    address: str = ""
+    open_hours: str = ""
+    default_duration: int = 30
+    default_price: float | None = None
+
+
+@api_router.get("/settings")
+async def get_settings(user: dict = Depends(current_user)):
+    doc = await db.settings.find_one({"owner_id": user["user_id"]})
+    if not doc:
+        settings = SettingsDoc(owner_id=user["user_id"], vet_name=user.get("name", ""))
+        await db.settings.insert_one(settings.to_mongo())
+        doc = await db.settings.find_one({"owner_id": user["user_id"]})
+    return ser(SettingsDoc, doc)
+
+
+@api_router.put("/settings")
+async def update_settings(body: SettingsBody, user: dict = Depends(current_user)):
+    update = body.model_dump(exclude_none=True)
+    update["updated_at"] = now_iso()
+    await db.settings.update_one({"owner_id": user["user_id"]}, {"$set": update}, upsert=True)
+    return ser(SettingsDoc, await db.settings.find_one({"owner_id": user["user_id"]}))
+
+
+@api_router.get("/admin/stats")
+async def admin_stats(user: dict = Depends(current_user)):
+    now_sp = datetime.now(SP_TZ)
+    month_start = now_sp.replace(day=1, hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
+    totals = {t["_id"]: t["total"] async for t in db.finances.aggregate([
+        {"$match": owner_filter(user, {"date": {"$gte": month_start}})},
+        {"$group": {"_id": "$type", "total": {"$sum": "$amount"}}},
+    ])}
+    species_counts = {s["_id"]: s["count"] async for s in db.pets.aggregate([
+        {"$match": owner_filter(user)},
+        {"$group": {"_id": "$species", "count": {"$sum": 1}}},
+    ])}
+    return {
+        "pets": await db.pets.count_documents(owner_filter(user)),
+        "tutors": await db.tutors.count_documents(owner_filter(user)),
+        "appointments_total": await db.appointments.count_documents(owner_filter(user)),
+        "appointments_upcoming": await db.appointments.count_documents(owner_filter(user, {"starts_at": {"$gte": now_iso()}, "status": {"$in": ["agendado", "confirmado"]}})),
+        "records": await db.records.count_documents(owner_filter(user)),
+        "vaccinations": await db.vaccinations.count_documents(owner_filter(user)),
+        "treatments_active": await db.treatments.count_documents(owner_filter(user, {"status": "ativo"})),
+        "reminders_pending": await db.reminders.count_documents(owner_filter(user, {"status": "pendente"})),
+        "month_revenue": round(totals.get("receita", 0), 2),
+        "month_expenses": round(totals.get("despesa", 0), 2),
+        "species_counts": species_counts,
+    }
+
+
+# ----------------------------------------------------------- upload/files ----
+EXT_BY_TYPE = {
+    "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/heic": "heic",
+    "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm",
+}
+
+
+@api_router.post("/upload", status_code=201)
+async def upload_file(file: UploadFile = File(...), user: dict = Depends(current_user)):
+    content = await file.read()
+    if len(content) > 60 * 1024 * 1024:
+        raise HTTPException(413, "Arquivo muito grande (máx. 60 MB)")
+    content_type = file.content_type or "application/octet-stream"
+    ext = EXT_BY_TYPE.get(content_type)
+    if not ext:
+        name_ext = (file.filename or "").lower().split(".")[-1]
+        if name_ext in {"jpg", "jpeg", "png", "webp", "heic", "mp4", "mov", "webm"}:
+            ext = "jpg" if name_ext == "jpeg" else name_ext
+            content_type = ("image/" if ext in {"jpg", "png", "webp", "heic"} else "video/") + ext
+        else:
+            raise HTTPException(400, "Envie apenas fotos (JPG, PNG, WEBP, HEIC) ou vídeos (MP4, MOV, WEBM)")
+    path = f"{APP_DIR}/uploads/{user['user_id']}/{uuid.uuid4().hex}.{ext}"
+    try:
+        await put_object_async(path, content, content_type)
+    except Exception as exc:
+        logger.error("Upload failed: %s", exc)
+        raise HTTPException(502, "Falha no envio do arquivo. Tente novamente.")
+    await db.media.insert_one({
+        "path": path, "owner_id": user["user_id"], "content_type": content_type,
+        "original_name": file.filename or "", "created_at": now_iso(),
+    })
+    return {"path": path, "type": "video" if content_type.startswith("video/") else "photo", "size": len(content)}
+
+
+@api_router.get("/files/{file_path:path}")
+async def get_file(file_path: str, request: Request):
+    user = await file_user(request)
+    if not user:
+        raise HTTPException(401, "Não autenticado")
+    media = await db.media.find_one({"path": file_path})
+    if media and media.get("owner_id") != user["user_id"]:
+        raise HTTPException(403, "Sem permissão")
+    try:
+        content, content_type = await get_object_async(file_path)
+    except Exception:
+        raise HTTPException(404, "Arquivo não encontrado")
+    return Response(content=content, media_type=content_type, headers={"Cache-Control": "private, max-age=86400"})
+
+
+# ------------------------------------------------------------------ boot ----
+app.include_router(api_router)
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+
+
+@app.on_event("startup")
+async def on_startup():
+    app.state.index_task = asyncio.create_task(ensure_indexes())
+    init_storage_safe()
+    try:
+        await seed_demo_data()
+    except Exception as exc:
+        logger.error("Seed failed: %s", exc)
+
+
+@app.on_event("shutdown")
+async def on_shutdown():
+    app.state.index_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await app.state.index_task
+    from database import client
+
+    client.close()

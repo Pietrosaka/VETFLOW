@@ -1,0 +1,193 @@
+{
+  "app_name": "VetFlow",
+  "personality": "1 iOS-Native Clean (Warm botanical earth tone variant)",
+  "personality_one_liner": "A calm, reliable, and warm veterinary practice management companion built for independent veterinarians in Brazil.",
+  "color": {
+    "surface": "#FDFCFA",
+    "onSurface": "#212529",
+    "surfaceSecondary": "#F4F1EA",
+    "onSurfaceSecondary": "#343A40",
+    "surfaceTertiary": "#EAE5DC",
+    "onSurfaceTertiary": "#495057",
+    "surfaceInverse": "#1A1D20",
+    "onSurfaceInverse": "#F8F9FA",
+    "brand": "#4A6B5D",
+    "brandPrimary": "#4A6B5D",
+    "onBrandPrimary": "#FFFFFF",
+    "brandSecondary": "#3D5A4E",
+    "onBrandSecondary": "#FFFFFF",
+    "brandTertiary": "#E2EBE6",
+    "onBrandTertiary": "#2C443A",
+    "success": "#3B7A57",
+    "onSuccess": "#FFFFFF",
+    "warning": "#C27803",
+    "onWarning": "#FFFFFF",
+    "error": "#B83B3B",
+    "onError": "#FFFFFF",
+    "info": "#3B6E8C",
+    "onInfo": "#FFFFFF",
+    "border": "#E2DDD2",
+    "borderStrong": "#C8C0B2",
+    "divider": "#EFECE4",
+    "muted": "#79807B",
+    "onBrand": "#FFFFFF"
+  },
+  "typography": {
+    "displayFontFamily": "PlusJakartaSans-SemiBold",
+    "textFontFamily": "PlusJakartaSans-Regular",
+    "scale": {
+      "sm": 12,
+      "base": 14,
+      "lg": 16,
+      "xl": 20,
+      "2xl": 24
+    }
+  },
+  "spacing": {
+    "rule": "Generous iOS vertical padding with 16pt lateral margins and 56pt minimum touch targets",
+    "xs": 4,
+    "sm": 8,
+    "md": 12,
+    "lg": 16,
+    "xl": 24,
+    "2xl": 32,
+    "3xl": 48
+  },
+  "radius_tokens": {
+    "sm": 6,
+    "md": 12,
+    "lg": 20,
+    "pill": 999
+  },
+  "shadow_tier": "1",
+  "navigation": "bottom_tabs",
+  "icon_set": "Ionicons",
+  "glassmorphism": {
+    "enabled": true,
+    "do's": [
+      "Use frosted glass on sticky headers and bottom tab bar over scrolling content",
+      "Apply 75% surface tint overlay on glass cards to preserve contrast"
+    ],
+    "dont's": [
+      "Do not apply blur to form inputs or dense data tables",
+      "Do not stack more than two blur layers on a single screen"
+    ]
+  },
+  "platform_libraries": {
+    "glass": {
+      "ios": "expo-glass-effect",
+      "android": "expo-blur",
+      "low_end_android_fallback": "solid surfaceSecondary"
+    },
+    "image": "expo-image",
+    "blur": "expo-blur",
+    "bottom_sheet": "@gorhom/bottom-sheet",
+    "animation": "react-native-reanimated",
+    "gesture": "react-native-gesture-handler"
+  },
+  "screens": [
+    {
+      "name": "Auth / Sign In",
+      "purpose": "Secure authentication supporting Emergent-managed Google Auth and Email/Password in pt-BR.",
+      "states": {
+        "loading": "Centered botanical spinner with subtle status text",
+        "empty": "Clean authentication card with email and password fields and Google SSO",
+        "error": "Inline error banner with red accent and retry action"
+      },
+      "layout": "Centered card layout with warm botanical backdrop, top app logo, clear tab switch between Login and Register, and prominent Google SSO button."
+    },
+    {
+      "name": "Dashboard",
+      "purpose": "Centralized daily command center displaying today's appointments, pending reminders, and quick operational stats.",
+      "states": {
+        "loading": "Skeleton appointment cards and stat blocks",
+        "empty": "Empty state illustration with prompt to schedule first appointment for the day",
+        "error": "Error banner with retry button to fetch daily records"
+      },
+      "layout": "Top greeting header with avatar, summary metrics row, Today's Appointments vertical timeline list with clinic/home visit tags, and pending reminder action strip."
+    },
+    {
+      "name": "Patients / Pets",
+      "purpose": "Directory and profile manager for veterinary patients with photo/video galleries, species, breed, and weight tracking.",
+      "states": {
+        "loading": "Grid skeleton loaders",
+        "empty": "Empty state with search reset and 'Cadastrar Pet' CTA",
+        "error": "Failed to load patient records alert with retry"
+      },
+      "layout": "Search header with filter chips (Dogs, Cats, Others), followed by a 2-column card grid displaying pet avatars, breed tags, weight, and tutor name."
+    },
+    {
+      "name": "Patient Profile & AI Summary",
+      "purpose": "Comprehensive patient file with multimedia gallery, clinical timeline, and AI-generated clinical history summary.",
+      "states": {
+        "loading": "Skeleton clinical history blocks and AI generating pulse",
+        "empty": "No clinical records yet. Tap 'Nova Consulta' to begin.",
+        "error": "Unable to generate AI summary. Check connection."
+      },
+      "layout": "Hero banner with pet photo, quick action buttons (WhatsApp tutor, Route, Medical Record), expandable AI Summary card, and chronological tabs (Medical, Vaccines, Prescriptions)."
+    },
+    {
+      "name": "Appointments & Map / Route",
+      "purpose": "Manage clinic appointments and home visits with integrated map, address details, and navigation route.",
+      "states": {
+        "loading": "Map skeleton and schedule placeholder list",
+        "empty": "No appointments scheduled for this date.",
+        "error": "Could not retrieve route or location data."
+      },
+      "layout": "Date picker strip at top, toggle between Agenda List and Interactive Map View, route card with distance calculation for home visits, and 'Novo Atendimento' floating action."
+    },
+    {
+      "name": "Medical Records & Treatments",
+      "purpose": "Detailed clinical notes, progress tracking, treatments, medications, vaccinations with next due dates, and prescriptions.",
+      "states": {
+        "loading": "List skeleton",
+        "empty": "No clinical history recorded.",
+        "error": "Error loading medical records."
+      },
+      "layout": "Segmented tab bar (Consultas, Vacinas, Receitas, Tratamentos), chronological record cards with status pills, and sticky 'Adicionar Registro' action."
+    },
+    {
+      "name": "Tutors / Clients",
+      "purpose": "Pet owner directory with contact info, address for home visits, and linked pets.",
+      "states": {
+        "loading": "Client list skeleton",
+        "empty": "No registered clients. Add your first tutor.",
+        "error": "Error loading client database."
+      },
+      "layout": "Search bar with quick filter, vertical list of tutor cards with phone, address, pet count, and direct WhatsApp / call action buttons."
+    },
+    {
+      "name": "Reminders & Notifications",
+      "purpose": "In-app reminders list and push notification configuration for follow-ups, vaccine boosters, and daily tasks.",
+      "states": {
+        "loading": "Reminder list skeleton",
+        "empty": "All caught up! No pending reminders.",
+        "error": "Failed to sync reminders."
+      },
+      "layout": "Categorized reminder sections (Hoje, Próximos, Concluídos), reminder cards with urgency indicators, and 'Criar Lembrete' button."
+    },
+    {
+      "name": "Financial & Admin",
+      "purpose": "Practice administration panel, payments and expenses tracking, clinic settings, and operational stats.",
+      "states": {
+        "loading": "Financial summary skeleton",
+        "empty": "No transactions recorded for this period.",
+        "error": "Failed to load financial records."
+      },
+      "layout": "Top monthly revenue vs expenses metric cards, transaction list with income/expense badges, and bottom settings links for practice hours and services."
+    }
+  ],
+  "images": {
+    "hero_golden": {
+      "url": "https://images.unsplash.com/photo-1602241628512-459cdd3234fe",
+      "dark": "https://images.unsplash.com/photo-1602241628512-459cdd3234fe",
+      "alt": "Golden Retriever patient portrait"
+    },
+    "hero_cat": {
+      "url": "https://images.unsplash.com/photo-1789586167281-90ba5463067c",
+      "dark": "https://images.unsplash.com/photo-1789586167281-90ba5463067c",
+      "alt": "Cat patient portrait"
+    }
+  },
+  "instructions_to_main_agent": "Implement VetFlow in Portuguese (pt-BR) with iOS-Native Clean botanical styling (#4A6B5D brand primary). Support Emergent Google Auth and Email/Password. Provide robust CRUD management for patients, tutors, appointments (with map & routing for home visits), medical records, vaccinations with due dates, treatments, prescriptions, reminders (in-app & simulated push), financial records, and AI clinical history summaries. Ensure WCAG AA contrast, touch targets >= 44pt, and full Loading/Empty/Error states on every screen."
+}
