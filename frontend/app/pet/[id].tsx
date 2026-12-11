@@ -2,7 +2,8 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { useState, type ReactNode } from "react";
-import { ActivityIndicator, Modal, Pressable, ScrollView, Text, View } from "react-native";
+import DateTimePicker, { type DateTimePickerEvent } from "@react-native-community/datetimepicker";
+import { ActivityIndicator, Modal, Platform, Pressable, ScrollView, Text, View } from "react-native";
 
 import { api } from "@/src/api";
 import { BodyText, Button, Card, Choice, Field, PageHeader, Screen, useUiStyles } from "@/src/components/ui";
@@ -41,6 +42,7 @@ export default function PetPage() {
   const [clinicalForm, setClinicalForm] = useState(emptyClinicalForm);
   const [formValues, setFormValues] = useState({ tutor_id: String(tutorId ?? ""), name: "", species: "cao", breed: "", birth_date: "", weight: "", notes: "" });
   const [formDirty, setFormDirty] = useState(false);
+  const [showBirthDatePicker, setShowBirthDatePicker] = useState(false);
   const { data: tutors = [] } = useQuery({ queryKey: ["tutors", "pet-form"], queryFn: () => api<Tutor[]>("/tutors") });
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ["pet-full", id],
@@ -60,7 +62,11 @@ export default function PetPage() {
 
   const updateForm = (key: keyof typeof formValues, value: string) => {
     setFormDirty(true);
-    setFormValues((current) => ({ ...current, [key]: value }));
+    setFormValues((current) => ({ ...(formDirty ? current : form), [key]: value }));
+  };
+  const changeBirthDate = (_event: DateTimePickerEvent, selectedDate?: Date) => {
+    setShowBirthDatePicker(Platform.OS === "ios");
+    if (selectedDate) updateForm("birth_date", dayjs(selectedDate).format("YYYY-MM-DD"));
   };
   const updateClinical = (key: keyof ReturnType<typeof emptyClinicalForm>, value: string) => setClinicalForm((current) => ({ ...current, [key]: value }));
   const refresh = async (petId = id) => {
@@ -204,7 +210,44 @@ export default function PetPage() {
             { label: "Cão", value: "cao" }, { label: "Gato", value: "gato" }, { label: "Ave", value: "ave" }, { label: "Réptil", value: "reptil" }, { label: "Outro", value: "outro" },
           ]} onChange={(v) => updateForm("species", v)} />
           <Field label="Raça" value={form.breed} onChangeText={(v) => updateForm("breed", v)} />
-          <Field label="Data de nascimento (AAAA-MM-DD)" value={form.birth_date} onChangeText={(v) => updateForm("birth_date", v)} inputProps={{ placeholder: "2022-01-30" }} />
+          <View style={ui.field}>
+            <Text style={ui.label}>Data de nascimento</Text>
+            {Platform.OS === "web" ? (
+              <input
+                aria-label="Data de nascimento"
+                type="date"
+                max={dayjs().format("YYYY-MM-DD")}
+                value={form.birth_date}
+                onChange={(event) => updateForm("birth_date", event.target.value)}
+                style={{
+                  minHeight: 48,
+                  width: "100%",
+                  borderRadius: 12,
+                  border: "0",
+                  background: "#F1F4F7",
+                  padding: "0 14px",
+                  color: "#0F172A",
+                  fontSize: 15,
+                  boxSizing: "border-box",
+                }}
+              />
+            ) : (
+              <>
+                <Pressable accessibilityRole="button" style={s.dateButton} onPress={() => setShowBirthDatePicker(true)}>
+                  <Text style={s.dateText}>{form.birth_date ? dayjs(form.birth_date).format("DD/MM/YYYY") : "Selecionar data"}</Text>
+                </Pressable>
+                {showBirthDatePicker && (
+                  <DateTimePicker
+                    value={form.birth_date ? dayjs(form.birth_date).toDate() : new Date()}
+                    mode="date"
+                    display={Platform.OS === "ios" ? "spinner" : "default"}
+                    maximumDate={new Date()}
+                    onChange={changeBirthDate}
+                  />
+                )}
+              </>
+            )}
+          </View>
           <Field label="Peso (kg)" value={form.weight} onChangeText={(v) => updateForm("weight", v)} inputProps={{ keyboardType: "decimal-pad" }} />
           <Field label="Observações" value={form.notes} onChangeText={(v) => updateForm("notes", v)} inputProps={{ multiline: true }} />
           {!!error && <Text style={s.error}>{error}</Text>}
@@ -330,6 +373,8 @@ const useStyles = makeStyles((c) => ({
   clinicalTitle: { color: c.onSurface, fontSize: 14, fontWeight: "600" },
   clinicalDetail: { color: c.onSurfaceTertiary, fontSize: 12, marginTop: 3 },
   link: { color: c.brandPrimary, fontWeight: "700", padding: 8 },
+  dateButton: { minHeight: 48, borderRadius: 12, backgroundColor: c.surfaceTertiary, paddingHorizontal: 14, justifyContent: "center" },
+  dateText: { color: c.onSurface, fontSize: 15 },
   noTutors: { gap: 8, padding: 12, borderRadius: 12, backgroundColor: c.brandTertiary },
   remove: { color: c.error, fontSize: 12, fontWeight: "600" },
   error: { color: c.error, padding: 12 },

@@ -6,6 +6,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
 import { makeStyles, useTheme } from "@/src/theme";
+import { formatBrazilianPhone } from "@/src/utils/phone";
 
 export default function Tutors() {
   const s = useStyles();
@@ -42,7 +43,7 @@ export default function Tutors() {
             <Pressable testID={`tutor-card-${item.id}`} style={s.card} onPress={() => router.push({ pathname: "/tutor/[id]", params: { id: item.id } })}>
               <View style={{ flex: 1 }}>
                 <Text style={s.name}>{item.name}</Text>
-                <Text style={s.meta}>{item.phone} · {item.pet_count} pet(s)</Text>
+                <Text style={s.meta}>{formatBrazilianPhone(item.phone)} · {item.pet_count} pet(s)</Text>
                 <Text style={s.open}>Ver cadastro ›</Text>
               </View>
               {!!item.phone && (

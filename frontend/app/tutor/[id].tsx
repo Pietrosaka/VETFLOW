@@ -6,6 +6,7 @@ import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-nati
 import { api } from "@/src/api";
 import { BodyText, Button, Card, Field, PageHeader, Screen } from "@/src/components/ui";
 import { makeStyles } from "@/src/theme";
+import { formatBrazilianPhone } from "@/src/utils/phone";
 
 type Pet = { id: string; name: string; species: string; breed?: string };
 type TutorData = { tutor: { id: string; name: string; phone: string; email?: string; notes?: string }; pets: Pet[] };
@@ -29,13 +30,13 @@ export default function TutorPage() {
   });
   const form = !formDirty && data?.tutor ? {
       name: data.tutor.name ?? "",
-      phone: data.tutor.phone ?? "",
+      phone: formatBrazilianPhone(data.tutor.phone ?? ""),
       email: data.tutor.email ?? "",
       notes: data.tutor.notes ?? "",
     } : formValues;
   const set = (key: keyof typeof formValues, value: string) => {
     setFormDirty(true);
-    setFormValues((current) => ({ ...current, [key]: value }));
+    setFormValues((current) => ({ ...(formDirty ? current : form), [key]: value }));
   };
   const save = async () => {
     setError("");
@@ -84,7 +85,7 @@ export default function TutorPage() {
       {editing ? (
         <ScrollView contentContainerStyle={s.form}>
           <Field label="Nome" value={form.name} onChangeText={(v) => set("name", v)} />
-          <Field label="Telefone" value={form.phone} onChangeText={(v) => set("phone", v)} inputProps={{ keyboardType: "phone-pad" }} />
+          <Field label="Telefone" value={form.phone} onChangeText={(v) => set("phone", formatBrazilianPhone(v))} inputProps={{ keyboardType: "phone-pad", maxLength: 15, placeholder: "(11) 99999-9999" }} />
           <Field label="E-mail" value={form.email} onChangeText={(v) => set("email", v)} inputProps={{ keyboardType: "email-address", autoCapitalize: "none" }} />
           <Field label="Observações" value={form.notes} onChangeText={(v) => set("notes", v)} inputProps={{ multiline: true }} />
           {!!error && <Text style={s.error}>{error}</Text>}
@@ -95,7 +96,7 @@ export default function TutorPage() {
         <ScrollView contentContainerStyle={s.body}>
           <Card>
             <Text style={s.sectionTitle}>Contato</Text>
-            <BodyText>{data?.tutor.phone || "Telefone não informado"}</BodyText>
+            <BodyText>{data?.tutor.phone ? formatBrazilianPhone(data.tutor.phone) : "Telefone não informado"}</BodyText>
             {!!data?.tutor.email && <BodyText>{data.tutor.email}</BodyText>}
             {!!data?.tutor.notes && <BodyText muted>{data.tutor.notes}</BodyText>}
           </Card>

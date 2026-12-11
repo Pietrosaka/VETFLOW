@@ -6,6 +6,7 @@ import { api } from "@/src/api";
 import { Button, Choice, Field, PageHeader, Screen } from "@/src/components/ui";
 import { makeStyles } from "@/src/theme";
 import { useThemePreference } from "@/src/theme-preference";
+import { formatBrazilianPhone } from "@/src/utils/phone";
 
 type Settings = {
   clinic_name: string;
@@ -31,14 +32,14 @@ export default function SettingsPage() {
   const form = formDirty ? formValues : {
     clinic_name: data?.clinic_name ?? "",
     vet_name: data?.vet_name ?? "",
-    phone: data?.phone ?? "",
-    whatsapp: data?.whatsapp ?? "",
+    phone: formatBrazilianPhone(data?.phone ?? ""),
+    whatsapp: formatBrazilianPhone(data?.whatsapp ?? ""),
     address: data?.address ?? "",
     open_hours: data?.open_hours ?? "",
   };
   const set = (key: keyof typeof formValues, value: string) => {
     setFormDirty(true);
-    setFormValues((current) => ({ ...current, [key]: value }));
+    setFormValues((current) => ({ ...(formDirty ? current : form), [key]: value }));
   };
   const changeTheme = async (value: string) => {
     if (value !== "system" && value !== "light" && value !== "dark") return;
@@ -94,8 +95,8 @@ export default function SettingsPage() {
         ) : <>
           <Field label="Nome da clínica" value={form.clinic_name} onChangeText={(v) => set("clinic_name", v)} />
           <Field label="Nome do(a) veterinário(a)" value={form.vet_name} onChangeText={(v) => set("vet_name", v)} />
-          <Field label="Telefone" value={form.phone} onChangeText={(v) => set("phone", v)} inputProps={{ keyboardType: "phone-pad" }} />
-          <Field label="WhatsApp" value={form.whatsapp} onChangeText={(v) => set("whatsapp", v)} inputProps={{ keyboardType: "phone-pad" }} />
+          <Field label="Telefone" value={form.phone} onChangeText={(v) => set("phone", formatBrazilianPhone(v))} inputProps={{ keyboardType: "phone-pad", maxLength: 15, placeholder: "(11) 99999-9999" }} />
+          <Field label="WhatsApp" value={form.whatsapp} onChangeText={(v) => set("whatsapp", formatBrazilianPhone(v))} inputProps={{ keyboardType: "phone-pad", maxLength: 15, placeholder: "(11) 99999-9999" }} />
           <Field label="Endereço" value={form.address} onChangeText={(v) => set("address", v)} />
           <Field label="Horário de atendimento" value={form.open_hours} onChangeText={(v) => set("open_hours", v)} />
           {!!message && <Text style={message.includes("salvas") ? s.success : s.error}>{message}</Text>}
