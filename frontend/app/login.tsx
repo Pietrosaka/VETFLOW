@@ -1,6 +1,6 @@
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useState } from "react";
-import { ActivityIndicator, Platform, Pressable, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, Animated, Easing, Platform, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { LOGIN, REGISTER } from "@/constants/testIds";
@@ -20,6 +20,8 @@ export default function Login() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [formOpacity] = useState(() => new Animated.Value(1));
+  const [formOffset] = useState(() => new Animated.Value(0));
   const isLogin = mode === "login";
   const oauthMessages: Record<string, string> = {
     account_exists: "Este e-mail já possui uma conta. Entre com o método usado no cadastro.",
@@ -30,6 +32,31 @@ export default function Login() {
     not_configured: "O login social ainda não foi configurado no servidor.",
   };
   const displayedError = error || (oauth_error ? oauthMessages[oauth_error] ?? oauthMessages.failed : "");
+
+  const changeMode = (nextMode: "login" | "register") => {
+    if (nextMode === mode) return;
+
+    formOpacity.stopAnimation();
+    formOffset.stopAnimation();
+    formOpacity.setValue(0);
+    formOffset.setValue(nextMode === "register" ? 12 : -12);
+    setError("");
+    setMode(nextMode);
+    Animated.parallel([
+      Animated.timing(formOpacity, {
+        toValue: 1,
+        duration: 220,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: Platform.OS !== "web",
+      }),
+      Animated.timing(formOffset, {
+        toValue: 0,
+        duration: 220,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: Platform.OS !== "web",
+      }),
+    ]).start();
+  };
 
   const submit = async () => {
     setBusy(true);
@@ -53,46 +80,51 @@ export default function Login() {
 
   return (
     <SafeAreaView style={s.screen}>
-      <View style={s.card}>
-        <Text style={s.title}>VetFlow</Text>
-        <Text style={s.sub}>Sua clínica veterinária, organizada.</Text>
-        <View style={s.tabs}>
-          {(["login", "register"] as const).map((m) => (
-            <Pressable key={m} testID={`auth-tab-${m}`} style={[s.tab, mode === m && s.tabOn]} onPress={() => setMode(m)}>
-              <Text style={[s.tabTxt, mode === m && s.tabTxtOn]}>{m === "login" ? "Entrar" : "Criar conta"}</Text>
+      <ScrollView contentContainerStyle={s.content} keyboardShouldPersistTaps="handled">
+        <View style={s.card}>
+          <Text style={s.title}>VetFlow</Text>
+          <Text style={s.sub}>Sua clínica veterinária, organizada.</Text>
+          <View style={s.tabs}>
+            {(["login", "register"] as const).map((m) => (
+              <Pressable key={m} testID={`auth-tab-${m}`} style={[s.tab, mode === m && s.tabOn]} onPress={() => changeMode(m)}>
+                <Text style={[s.tabTxt, mode === m && s.tabTxtOn]}>{m === "login" ? "Entrar" : "Criar conta"}</Text>
+              </Pressable>
+            ))}
+          </View>
+          <Animated.View style={[s.formContent, { opacity: formOpacity, transform: [{ translateX: formOffset }] }]}>
+            {!isLogin && (
+              <TextInput testID={REGISTER.nameInput} style={s.input} placeholder="Nome" placeholderTextColor={colors.onSurfaceTertiary} value={name} onChangeText={setName} />
+            )}
+            <TextInput testID={isLogin ? LOGIN.emailInput : REGISTER.emailInput} style={s.input} placeholder="E-mail" placeholderTextColor={colors.onSurfaceTertiary} autoCapitalize="none" keyboardType="email-address" value={email} onChangeText={setEmail} />
+            <TextInput testID={isLogin ? LOGIN.passwordInput : REGISTER.passwordInput} style={s.input} placeholder="Senha" placeholderTextColor={colors.onSurfaceTertiary} secureTextEntry value={password} onChangeText={setPassword} />
+            {isLogin && (
+              <Pressable onPress={() => router.push("/forgot-password")} style={s.forgotLink}>
+                <Text style={s.linkText}>Esqueci minha senha</Text>
+              </Pressable>
+            )}
+            {!!displayedError && <Text style={s.error}>{displayedError}</Text>}
+            <Pressable testID={isLogin ? LOGIN.submitButton : REGISTER.submitButton} style={s.btn} onPress={submit} disabled={busy}>
+              {busy ? <ActivityIndicator color={colors.onBrandPrimary} /> : <Text style={s.btnTxt}>{isLogin ? "Entrar" : "Criar conta"}</Text>}
             </Pressable>
-          ))}
+            {isLogin && Platform.OS === "web" && (
+              <>
+                <View style={s.divider}><Text style={s.dividerText}>ou continue com</Text></View>
+                <Pressable style={s.socialBtn} onPress={startSocialLogin} disabled={busy}>
+                  <Text style={s.socialTxt}>Continuar com Google</Text>
+                </Pressable>
+              </>
+            )}
+          </Animated.View>
         </View>
-        {!isLogin && (
-          <TextInput testID={REGISTER.nameInput} style={s.input} placeholder="Nome" placeholderTextColor={colors.onSurfaceTertiary} value={name} onChangeText={setName} />
-        )}
-        <TextInput testID={isLogin ? LOGIN.emailInput : REGISTER.emailInput} style={s.input} placeholder="E-mail" placeholderTextColor={colors.onSurfaceTertiary} autoCapitalize="none" keyboardType="email-address" value={email} onChangeText={setEmail} />
-        <TextInput testID={isLogin ? LOGIN.passwordInput : REGISTER.passwordInput} style={s.input} placeholder="Senha" placeholderTextColor={colors.onSurfaceTertiary} secureTextEntry value={password} onChangeText={setPassword} />
-        {isLogin && (
-          <Pressable onPress={() => router.push("/forgot-password")} style={s.forgotLink}>
-            <Text style={s.linkText}>Esqueci minha senha</Text>
-          </Pressable>
-        )}
-        {!!displayedError && <Text style={s.error}>{displayedError}</Text>}
-        <Pressable testID={isLogin ? LOGIN.submitButton : REGISTER.submitButton} style={s.btn} onPress={submit} disabled={busy}>
-          {busy ? <ActivityIndicator color={colors.onBrandPrimary} /> : <Text style={s.btnTxt}>{isLogin ? "Entrar" : "Criar conta"}</Text>}
-        </Pressable>
-        {isLogin && Platform.OS === "web" && (
-          <>
-            <View style={s.divider}><Text style={s.dividerText}>ou continue com</Text></View>
-            <Pressable style={s.socialBtn} onPress={startSocialLogin} disabled={busy}>
-              <Text style={s.socialTxt}>Continuar com Google</Text>
-            </Pressable>
-          </>
-        )}
-      </View>
+      </ScrollView>
     </SafeAreaView>
   );
 }
 
 const useStyles = makeStyles((c) => ({
-  screen: { flex: 1, backgroundColor: c.surfaceSecondary, justifyContent: "center", padding: 16 },
-  card: { backgroundColor: c.surface, borderRadius: 20, padding: 24, gap: 12, borderWidth: 1, borderColor: c.border },
+  screen: { flex: 1, backgroundColor: c.surfaceSecondary, padding: 16 },
+  content: { flexGrow: 1, justifyContent: "center" },
+  card: { minHeight: 520, backgroundColor: c.surface, borderRadius: 20, padding: 24, gap: 12, borderWidth: 1, borderColor: c.border },
   title: { fontSize: 24, fontWeight: "700", color: c.brandPrimary },
   sub: { fontSize: 14, color: c.onSurfaceTertiary, marginBottom: 8 },
   tabs: { flexDirection: "row", backgroundColor: c.surfaceTertiary, borderRadius: 12, padding: 4 },
@@ -100,6 +132,7 @@ const useStyles = makeStyles((c) => ({
   tabOn: { backgroundColor: c.surface },
   tabTxt: { color: c.onSurfaceTertiary, fontSize: 14 },
   tabTxtOn: { color: c.onSurface, fontWeight: "600" },
+  formContent: { gap: 12 },
   input: { height: 52, borderRadius: 12, backgroundColor: c.surfaceTertiary, paddingHorizontal: 16, fontSize: 16, color: c.onSurface },
   error: { color: c.error, fontSize: 14 },
   btn: { height: 56, borderRadius: 12, backgroundColor: c.brandPrimary, alignItems: "center", justifyContent: "center" },
