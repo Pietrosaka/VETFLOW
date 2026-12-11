@@ -1,7 +1,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { useState } from "react";
-import { ActivityIndicator, FlatList, Modal, Pressable, RefreshControl, ScrollView, Text, View } from "react-native";
+import DateTimePicker, { type DateTimePickerEvent } from "@react-native-community/datetimepicker";
+import { ActivityIndicator, FlatList, Modal, Platform, Pressable, RefreshControl, ScrollView, Text, View } from "react-native";
 
 import { api } from "@/src/api";
 import { BodyText, Button, Card, Choice, Field, Screen, useUiStyles } from "@/src/components/ui";
@@ -47,6 +48,7 @@ export default function Appointments() {
   const [petId, setPetId] = useState("");
   const [date, setDate] = useState(dayjs().format("YYYY-MM-DD"));
   const [time, setTime] = useState(dayjs().add(1, "hour").format("HH:00"));
+  const [showDatePicker, setShowDatePicker] = useState(false);
   const [type, setType] = useState("consulta");
   const [duration, setDuration] = useState("");
   const [price, setPrice] = useState("");
@@ -58,6 +60,32 @@ export default function Appointments() {
   const { data: pets = [] } = useQuery({ queryKey: ["pets", "appointment-picker"], queryFn: () => api<Pet[]>("/pets") });
   const visibleAppointments = appointments?.filter((item) => filter === "todos" || item.status === filter);
 
+  const formatTime = (value: string) => {
+    const digits = value.replace(/\D/g, "").slice(0, 4);
+    if (digits.length <= 2) return digits;
+    return `${digits.slice(0, 2)}:${digits.slice(2)}`;
+  };
+
+  const formatBrl = (value: string) => {
+    const digits = value.replace(/\D/g, "");
+    if (!digits) return "";
+    const cents = Number(digits);
+    return `R$ ${(cents / 100).toLocaleString("pt-BR", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
+  };
+
+  const parseBrl = (value: string) => {
+    const digits = value.replace(/\D/g, "");
+    return digits ? Number(digits) / 100 : 0;
+  };
+
+  const changeDate = (_event: DateTimePickerEvent, selectedDate?: Date) => {
+    setShowDatePicker(Platform.OS === "ios");
+    if (selectedDate) setDate(dayjs(selectedDate).format("YYYY-MM-DD"));
+  };
+
   const invalidate = async () => {
     await Promise.all([
       client.invalidateQueries({ queryKey: ["appointments"] }),
@@ -67,6 +95,9 @@ export default function Appointments() {
   const create = async () => {
     setError("");
     if (!petId) return setError("Cadastre ou selecione um pet para agendar.");
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) {
+      return setError("Informe um horário válido no formato HH:mm.");
+    }
     const startsAt = new Date(`${date}T${time}:00`);
     if (Number.isNaN(startsAt.getTime())) return setError("Informe uma data e horário válidos.");
     const estimatedDuration = duration.trim() ? Number(duration) : undefined;
@@ -84,7 +115,7 @@ export default function Appointments() {
           type,
           status: "agendado",
           location_type: "clinica",
-          price: price ? Number(price.replace(",", ".")) : undefined,
+          price: price ? parseBrl(price) : undefined,
           notes: notes || undefined,
         },
       });
@@ -185,11 +216,46 @@ export default function Appointments() {
           </View>
           <ScrollView contentContainerStyle={s.form}>
             <Choice label="Paciente" value={petId} options={pets.map((pet) => ({ label: pet.name, value: pet.id }))} onChange={setPetId} />
-            <Field label="Data (AAAA-MM-DD)" value={date} onChangeText={setDate} inputProps={{ placeholder: "2026-12-10" }} />
-            <Field label="Horário" value={time} onChangeText={setTime} inputProps={{ placeholder: "14:30" }} />
+            <View style={s.field}>
+              <Text style={s.fieldLabel}>Data</Text>
+              {Platform.OS === "web" ? (
+                <input
+                  aria-label="Data"
+                  type="date"
+                  value={date}
+                  onChange={(event) => setDate(event.target.value)}
+                  style={{
+                    minHeight: 48,
+                    width: "100%",
+                    borderRadius: 12,
+                    border: "0",
+                    background: "#F1F4F7",
+                    padding: "0 14px",
+                    color: "#0F172A",
+                    fontSize: 15,
+                    boxSizing: "border-box",
+                  }}
+                />
+              ) : (
+                <>
+                  <Pressable accessibilityRole="button" style={s.dateButton} onPress={() => setShowDatePicker(true)}>
+                    <Text style={s.dateText}>{dayjs(date).format("DD/MM/YYYY")}</Text>
+                  </Pressable>
+                  {showDatePicker && (
+                    <DateTimePicker
+                      value={dayjs(date).toDate()}
+                      mode="date"
+                      display={Platform.OS === "ios" ? "spinner" : "default"}
+                      onChange={changeDate}
+                    />
+                  )}
+                </>
+              )}
+            </View>
+            <Field label="Horário" value={time} onChangeText={(value) => setTime(formatTime(value))} inputProps={{ placeholder: "14:30", keyboardType: "number-pad", maxLength: 5 }} />
             <Choice label="Tipo" value={type} options={[...TYPES]} onChange={setType} />
             <Field label="Duração estimada (opcional)" value={duration} onChangeText={setDuration} inputProps={{ keyboardType: "number-pad", placeholder: "Informe se tiver uma estimativa" }} />
-            <Field label="Valor (R$)" value={price} onChangeText={setPrice} inputProps={{ keyboardType: "decimal-pad" }} />
+            <Field label="Valor" value={price} onChangeText={(value) => setPrice(formatBrl(value))} inputProps={{ keyboardType: "number-pad", placeholder: "R$ 0,00" }} />
             <Field label="Observações" value={notes} onChangeText={setNotes} inputProps={{ multiline: true }} />
             {!!error && <Text style={s.error}>{error}</Text>}
             <Button label="Salvar atendimento" onPress={create} disabled={busy} />
@@ -225,6 +291,10 @@ const useStyles = makeStyles((c) => ({
   error: { color: c.error, padding: 16 },
   modalHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: 16, borderBottomWidth: 1, borderBottomColor: c.border },
   form: { padding: 16, gap: 16, paddingBottom: 36 },
+  field: { gap: 6 },
+  fieldLabel: { fontSize: 13, fontWeight: "600", color: c.onSurface },
+  dateButton: { minHeight: 48, borderRadius: 12, backgroundColor: c.surfaceTertiary, justifyContent: "center", paddingHorizontal: 14 },
+  dateText: { color: c.onSurface, fontSize: 15 },
 }));
 
 function statusLabel(status: string) {
