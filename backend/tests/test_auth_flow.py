@@ -136,3 +136,10 @@ def test_oauth_start_binds_state_to_secure_http_only_cookie(monkeypatch):
     assert "httponly" in cookie
     assert "secure" in cookie
     assert "samesite=lax" in cookie
+
+
+def test_oauth_settings_rejects_unsupported_provider():
+    with pytest.raises(HTTPException) as exc:
+        server._oauth_settings("unsupported-provider")
+
+    assert exc.value.status_code == 404

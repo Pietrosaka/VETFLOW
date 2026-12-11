@@ -45,9 +45,9 @@ export default function Login() {
     }
   };
 
-  const startSocialLogin = (provider: "google" | "microsoft") => {
+  const startSocialLogin = () => {
     if (Platform.OS === "web") {
-      window.location.assign(`${BACKEND_URL}/api/auth/oauth/${provider}/start`);
+      window.location.assign(`${BACKEND_URL}/api/auth/oauth/google/start`);
     }
   };
 
@@ -80,11 +80,8 @@ export default function Login() {
         {isLogin && Platform.OS === "web" && (
           <>
             <View style={s.divider}><Text style={s.dividerText}>ou continue com</Text></View>
-            <Pressable style={s.socialBtn} onPress={() => startSocialLogin("google")} disabled={busy}>
+            <Pressable style={s.socialBtn} onPress={startSocialLogin} disabled={busy}>
               <Text style={s.socialTxt}>Continuar com Google</Text>
-            </Pressable>
-            <Pressable style={s.socialBtn} onPress={() => startSocialLogin("microsoft")} disabled={busy}>
-              <Text style={s.socialTxt}>Continuar com Microsoft</Text>
             </Pressable>
           </>
         )}

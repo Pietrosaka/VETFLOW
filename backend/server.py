@@ -235,14 +235,6 @@ OAUTH_PROVIDERS = {
         "userinfo_url": "https://openidconnect.googleapis.com/v1/userinfo",
         "scope": "openid email profile",
     },
-    "microsoft": {
-        "client_id_env": "MICROSOFT_CLIENT_ID",
-        "client_secret_env": "MICROSOFT_CLIENT_SECRET",
-        "authorize_url": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
-        "token_url": "https://login.microsoftonline.com/common/oauth2/v2.0/token",
-        "userinfo_url": "https://graph.microsoft.com/oidc/userinfo",
-        "scope": "openid email profile User.Read",
-    },
 }
 
 
@@ -453,7 +445,6 @@ async def auth_oauth_callback(
     email = str(profile.get("email") or "").strip().lower()
     subject = str(profile.get("sub") or "")
     email_verified = profile.get("email_verified") is True or str(profile.get("email_verified", "")).lower() == "true"
-    # Microsoft UserInfo does not guarantee email_verified, so it cannot safely auto-link by e-mail.
     if not email or not subject or (provider == "google" and not email_verified):
         return _login_redirect(frontend_url, "email_unverified", provider)
 
