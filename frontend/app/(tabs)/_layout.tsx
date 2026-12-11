@@ -30,7 +30,7 @@ export default function TabsLayout() {
         tabBarIconStyle: desktop ? { marginRight: 10 } : undefined,
         tabBarLabelStyle: desktop ? { fontSize: 14, fontWeight: "600" } : undefined,
         tabBarStyle: desktop
-          ? { width: 220, backgroundColor: colors.surface, borderRightColor: colors.border, borderRightWidth: 1, borderTopWidth: 0, paddingVertical: 20 }
+          ? { width: 190, minWidth: 190, backgroundColor: colors.surface, borderRightColor: colors.border, borderRightWidth: 1, borderTopWidth: 0, paddingVertical: 20 }
           : { backgroundColor: colors.surface, borderTopColor: colors.border },
       }}
     >

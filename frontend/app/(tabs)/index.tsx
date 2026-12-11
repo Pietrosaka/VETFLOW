@@ -8,6 +8,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { api } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { makeStyles, useTheme } from "@/src/theme";
+import { professionalName } from "@/src/utils/name";
 
 const brl = (n: number) => n.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 
@@ -17,6 +18,7 @@ export default function Dashboard() {
   const router = useRouter();
   const { user, logout } = useAuth();
   const { data, isLoading, isError, refetch, isRefetching } = useQuery({ queryKey: ["dashboard"], queryFn: () => api("/dashboard") });
+  const greeting = professionalName(user?.name);
 
   return (
     <SafeAreaView style={s.screen} edges={["top"]}>
@@ -24,7 +26,9 @@ export default function Dashboard() {
         <View style={s.header}>
           <View>
             <Text style={s.eyebrow}>VETFLOW · GESTÃO VETERINÁRIA</Text>
-            <Text style={s.hello}>Olá, {user?.name?.split(" ")[0]}</Text>
+            <Text style={s.hello}>
+              Olá, {greeting.firstName ? `${greeting.title} ${greeting.firstName}` : greeting.title}
+            </Text>
           </View>
           <Pressable testID={"logout-button"} onPress={logout}><Text style={s.link}>Sair</Text></Pressable>
         </View>
