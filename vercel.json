@@ -1,6 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "cd frontend && npx expo export --platform web",
-  "outputDirectory": "frontend/dist",
+  "buildCommand": "npx expo export --platform web",
+  "outputDirectory": "dist",
   "framework": null
 }
