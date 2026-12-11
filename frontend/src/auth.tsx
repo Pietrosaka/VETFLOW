@@ -9,6 +9,9 @@ type Ctx = {
   loading: boolean;
   login: (email: string, password: string) => Promise<void>;
   register: (name: string, email: string, password: string) => Promise<void>;
+  requestPasswordReset: (email: string) => Promise<string>;
+  resetPassword: (token: string, password: string) => Promise<string>;
+  completeOAuth: (ticket: string) => Promise<void>;
   logout: () => Promise<void>;
 };
 
@@ -43,6 +46,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       login: async (email, password) => finish(await api("/auth/login", { method: "POST", body: { email, password } })),
       register: async (name, email, password) =>
         finish(await api("/auth/register", { method: "POST", body: { name, email, password } })),
+      requestPasswordReset: async (email) =>
+        (await api<{ message: string }>("/auth/forgot-password", { method: "POST", body: { email } })).message,
+      resetPassword: async (token, password) =>
+        (await api<{ message: string }>("/auth/reset-password", { method: "POST", body: { token, password } })).message,
+      completeOAuth: async (ticket) =>
+        finish(await api("/auth/oauth/exchange", { method: "POST", body: { ticket } })),
       logout: async () => {
         try { await api("/auth/logout", { method: "POST" }); } catch {}
         await storage.secureRemove(TOKEN_KEY);

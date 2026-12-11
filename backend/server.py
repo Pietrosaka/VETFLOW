@@ -1,20 +1,25 @@
 # VetFlow — FastAPI backend for a solo veterinary practice (pt-BR)
 import asyncio
+import hashlib
 import logging
 import os
+import secrets
 import uuid
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
+import httpx
 from bson import ObjectId
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response
+from fastapi.responses import RedirectResponse, Response
 from pydantic import BaseModel
 from pymongo import ASCENDING, IndexModel
+from pymongo.errors import DuplicateKeyError
 from starlette.middleware.cors import CORSMiddleware
 
 from database import BaseDocument, db, now_iso
@@ -51,6 +56,21 @@ INDEXES: dict[str, list[IndexModel]] = {
     "user_sessions": [
         IndexModel([("session_token", ASCENDING)], name="session_token", unique=True),
         IndexModel([("expires_at", ASCENDING)], name="expires_at_ttl", expireAfterSeconds=0),
+    ],
+    "password_reset_tokens": [
+        IndexModel([("user_id", ASCENDING)], name="user_id", unique=True),
+        IndexModel([("expires_at", ASCENDING)], name="expires_at_ttl", expireAfterSeconds=0),
+    ],
+    "auth_oauth_states": [
+        IndexModel([("state", ASCENDING)], name="state", unique=True),
+        IndexModel([("expires_at", ASCENDING)], name="expires_at_ttl", expireAfterSeconds=0),
+    ],
+    "auth_login_tickets": [
+        IndexModel([("ticket_hash", ASCENDING)], name="ticket_hash", unique=True),
+        IndexModel([("expires_at", ASCENDING)], name="expires_at_ttl", expireAfterSeconds=0),
+    ],
+    "user_identities": [
+        IndexModel([("provider", ASCENDING), ("subject", ASCENDING)], name="provider_subject", unique=True),
     ],
     "tutors": [
         IndexModel([("owner_id", ASCENDING), ("name", ASCENDING)], name="owner_name"),
@@ -191,6 +211,323 @@ class EmailLoginBody(BaseModel):
 
 class GoogleSessionBody(BaseModel):
     session_id: str
+
+
+class ForgotPasswordBody(BaseModel):
+    email: str
+
+
+class ResetPasswordBody(BaseModel):
+    token: str
+    password: str
+
+
+class OAuthTicketBody(BaseModel):
+    ticket: str
+
+
+OAUTH_PROVIDERS = {
+    "google": {
+        "client_id_env": "GOOGLE_CLIENT_ID",
+        "client_secret_env": "GOOGLE_CLIENT_SECRET",
+        "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth",
+        "token_url": "https://oauth2.googleapis.com/token",
+        "userinfo_url": "https://openidconnect.googleapis.com/v1/userinfo",
+        "scope": "openid email profile",
+    },
+    "microsoft": {
+        "client_id_env": "MICROSOFT_CLIENT_ID",
+        "client_secret_env": "MICROSOFT_CLIENT_SECRET",
+        "authorize_url": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+        "token_url": "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+        "userinfo_url": "https://graph.microsoft.com/oidc/userinfo",
+        "scope": "openid email profile User.Read",
+    },
+}
+
+
+def _oauth_settings(provider: str) -> tuple[dict[str, str], str, str]:
+    config = OAUTH_PROVIDERS.get(provider)
+    if not config:
+        raise HTTPException(404, "Provedor de login não encontrado")
+    client_id = os.getenv(config["client_id_env"], "")
+    client_secret = os.getenv(config["client_secret_env"], "")
+    api_url = os.getenv("VETFLOW_API_URL", "").rstrip("/")
+    frontend_url = os.getenv("VETFLOW_FRONTEND_URL", "").rstrip("/")
+    if not client_id or not client_secret or not api_url or not frontend_url:
+        raise HTTPException(503, "Login social ainda não está configurado")
+    return config, f"{api_url}/api/auth/oauth/{provider}/callback", frontend_url
+
+
+def _token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _expired(record: dict, field: str = "expires_at") -> bool:
+    expires_at = record.get(field)
+    if not isinstance(expires_at, datetime):
+        return True
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    return expires_at <= datetime.now(timezone.utc)
+
+
+def _login_redirect(frontend_url: str, error: str, provider: str | None = None) -> RedirectResponse:
+    response = RedirectResponse(f"{frontend_url}/login?{urlencode({'oauth_error': error})}", status_code=303)
+    if provider:
+        response.delete_cookie(f"vf_oauth_state_{provider}", path=f"/api/auth/oauth/{provider}/callback")
+    return response
+
+
+async def _send_password_reset_email(email: str, reset_url: str) -> None:
+    api_key = os.getenv("RESEND_API_KEY", "")
+    from_email = os.getenv("RESEND_FROM_EMAIL", "")
+    if not api_key or not from_email:
+        raise HTTPException(503, "O envio de e-mails para recuperação de senha não está configurado")
+
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.post(
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={
+                "from": from_email,
+                "to": [email],
+                "subject": "Redefinição de senha do VetFlow",
+                "html": (
+                    "<p>Recebemos uma solicitação para redefinir sua senha do VetFlow.</p>"
+                    f'<p><a href="{reset_url}">Criar uma nova senha</a></p>'
+                    "<p>Se você não solicitou esta alteração, ignore este e-mail.</p>"
+                ),
+            },
+        )
+    response.raise_for_status()
+
+
+@api_router.post("/auth/forgot-password", status_code=202)
+async def auth_forgot_password(body: ForgotPasswordBody):
+    frontend_url = os.getenv("VETFLOW_FRONTEND_URL", "").rstrip("/")
+    if not frontend_url:
+        raise HTTPException(503, "A URL pública do VetFlow não está configurada")
+    if not os.getenv("RESEND_API_KEY") or not os.getenv("RESEND_FROM_EMAIL"):
+        raise HTTPException(503, "O envio de e-mails para recuperação de senha não está configurado")
+
+    email = body.email.strip().lower()
+    user = await db.users.find_one({"email": email}, {"user_id": 1})
+    if user:
+        now = datetime.now(timezone.utc)
+        recent_token = await db.password_reset_tokens.find_one(
+            {"user_id": user["user_id"], "created_at": {"$gt": now - timedelta(minutes=1)}}
+        )
+        if not recent_token:
+            token = secrets.token_urlsafe(32)
+            await db.password_reset_tokens.update_one(
+                {"user_id": user["user_id"]},
+                {
+                    "$set": {
+                        "token_hash": _token_digest(token),
+                        "created_at": now,
+                        "expires_at": now + timedelta(minutes=30),
+                    }
+                },
+                upsert=True,
+            )
+            reset_url = f"{frontend_url}/reset-password?{urlencode({'token': token})}"
+            try:
+                await _send_password_reset_email(email, reset_url)
+            except httpx.HTTPError as exc:
+                logger.error("Falha ao enviar e-mail de redefinição pelo Resend: %s", exc)
+                await db.password_reset_tokens.delete_one(
+                    {"user_id": user["user_id"], "token_hash": _token_digest(token)}
+                )
+
+    return {"message": "Se este e-mail estiver cadastrado, você receberá instruções para redefinir a senha."}
+
+
+@api_router.post("/auth/reset-password")
+async def auth_reset_password(body: ResetPasswordBody):
+    if len(body.password) < 8:
+        raise HTTPException(400, "A senha precisa ter pelo menos 8 caracteres")
+    token_record = await db.password_reset_tokens.find_one_and_delete({"token_hash": _token_digest(body.token)})
+    if not token_record or _expired(token_record):
+        raise HTTPException(400, "Link inválido ou expirado. Solicite uma nova redefinição.")
+
+    result = await db.users.update_one(
+        {"user_id": token_record["user_id"]},
+        {"$set": {"password_hash": hash_password(body.password)}},
+    )
+    if result.matched_count != 1:
+        raise HTTPException(400, "Link inválido ou expirado. Solicite uma nova redefinição.")
+    await db.user_sessions.delete_many({"user_id": token_record["user_id"]})
+    return {"message": "Senha redefinida com sucesso. Entre novamente com sua nova senha."}
+
+
+@api_router.get("/auth/oauth/{provider}/start")
+async def auth_oauth_start(provider: str):
+    try:
+        config, redirect_uri, _ = _oauth_settings(provider)
+    except HTTPException as exc:
+        frontend_url = os.getenv("VETFLOW_FRONTEND_URL", "").rstrip("/")
+        if exc.status_code != 503 or not frontend_url:
+            raise
+        return _login_redirect(frontend_url, "not_configured")
+    state = secrets.token_urlsafe(32)
+    now = datetime.now(timezone.utc)
+    await db.auth_oauth_states.insert_one(
+        {
+            "state": state,
+            "provider": provider,
+            "created_at": now,
+            "expires_at": now + timedelta(minutes=10),
+        }
+    )
+    authorize_url = config["authorize_url"] + "?" + urlencode(
+        {
+            "client_id": os.environ[config["client_id_env"]],
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": config["scope"],
+            "state": state,
+        }
+    )
+    response = RedirectResponse(authorize_url, status_code=303)
+    response.set_cookie(
+        f"vf_oauth_state_{provider}",
+        state,
+        max_age=600,
+        path=f"/api/auth/oauth/{provider}/callback",
+        secure=redirect_uri.startswith("https://"),
+        httponly=True,
+        samesite="lax",
+    )
+    return response
+
+
+@api_router.get("/auth/oauth/{provider}/callback")
+async def auth_oauth_callback(
+    provider: str,
+    request: Request,
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+):
+    config, redirect_uri, frontend_url = _oauth_settings(provider)
+    cookie_state = request.cookies.get(f"vf_oauth_state_{provider}", "")
+    if not state or not secrets.compare_digest(cookie_state, state):
+        return _login_redirect(frontend_url, "failed", provider)
+    if error or not code or not state:
+        return _login_redirect(frontend_url, "cancelled" if error == "access_denied" else "failed", provider)
+
+    state_record = await db.auth_oauth_states.find_one_and_delete({"state": state, "provider": provider})
+    if not state_record or _expired(state_record):
+        return _login_redirect(frontend_url, "expired", provider)
+
+    client_id = os.environ[config["client_id_env"]]
+    client_secret = os.environ[config["client_secret_env"]]
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            token_response = await client.post(
+                config["token_url"],
+                data={
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "code": code,
+                    "grant_type": "authorization_code",
+                    "redirect_uri": redirect_uri,
+                },
+            )
+            token_response.raise_for_status()
+            access_token = token_response.json().get("access_token")
+            if not access_token:
+                logger.warning("OAuth %s callback did not return an access token", provider)
+                return _login_redirect(frontend_url, "failed", provider)
+            profile_response = await client.get(
+                config["userinfo_url"],
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            profile_response.raise_for_status()
+            profile = profile_response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("OAuth %s verification failed: %s", provider, exc)
+        return _login_redirect(frontend_url, "failed", provider)
+
+    email = str(profile.get("email") or "").strip().lower()
+    subject = str(profile.get("sub") or "")
+    email_verified = profile.get("email_verified") is True or str(profile.get("email_verified", "")).lower() == "true"
+    # Microsoft UserInfo does not guarantee email_verified, so it cannot safely auto-link by e-mail.
+    if not email or not subject or (provider == "google" and not email_verified):
+        return _login_redirect(frontend_url, "email_unverified", provider)
+
+    identity = await db.user_identities.find_one({"provider": provider, "subject": subject})
+    user = await db.users.find_one({"user_id": identity["user_id"]}) if identity else None
+    if identity and not user:
+        logger.error("OAuth identity points to a missing user")
+        return _login_redirect(frontend_url, "failed", provider)
+
+    if not user:
+        user = await db.users.find_one({"email": email})
+        if user:
+            if not email_verified:
+                return _login_redirect(frontend_url, "account_exists", provider)
+            user_id = user["user_id"]
+            await db.users.update_one(
+                {"user_id": user_id},
+                {"$set": {"name": profile.get("name") or user.get("name", ""), "picture": profile.get("picture")}},
+            )
+        else:
+            new_user = UserDoc(
+                user_id=f"user_{uuid.uuid4().hex[:12]}",
+                email=email,
+                name=profile.get("name") or "Veterinário(a)",
+                picture=profile.get("picture"),
+                role="vet",
+            )
+            try:
+                await db.users.insert_one(new_user.to_mongo())
+                user_id = new_user.user_id
+            except DuplicateKeyError:
+                user = await db.users.find_one({"email": email})
+                if not user:
+                    return _login_redirect(frontend_url, "failed", provider)
+                user_id = user["user_id"]
+
+        try:
+            await db.user_identities.insert_one({"provider": provider, "subject": subject, "user_id": user_id})
+        except DuplicateKeyError:
+            identity = await db.user_identities.find_one({"provider": provider, "subject": subject})
+            if not identity:
+                return _login_redirect(frontend_url, "failed", provider)
+            user_id = identity["user_id"]
+    else:
+        user_id = user["user_id"]
+
+    ticket = secrets.token_urlsafe(32)
+    now = datetime.now(timezone.utc)
+    await db.auth_login_tickets.insert_one(
+        {
+            "ticket_hash": _token_digest(ticket),
+            "user_id": user_id,
+            "created_at": now,
+            "expires_at": now + timedelta(minutes=2),
+        }
+    )
+    response = RedirectResponse(
+        f"{frontend_url}/auth/callback?{urlencode({'ticket': ticket})}",
+        status_code=303,
+    )
+    response.delete_cookie(f"vf_oauth_state_{provider}", path=f"/api/auth/oauth/{provider}/callback")
+    return response
+
+
+@api_router.post("/auth/oauth/exchange")
+async def auth_oauth_exchange(body: OAuthTicketBody):
+    ticket = await db.auth_login_tickets.find_one_and_delete({"ticket_hash": _token_digest(body.ticket)})
+    if not ticket or _expired(ticket):
+        raise HTTPException(401, "A sessão de login expirou. Tente novamente.")
+    user_doc = await db.users.find_one({"user_id": ticket["user_id"]}, {"_id": 0})
+    if not user_doc:
+        raise HTTPException(401, "Não foi possível concluir o login.")
+    user_doc.pop("password_hash", None)
+    return {"session_token": await create_session(ticket["user_id"]), "user": user_doc}
 
 
 @api_router.post("/auth/register", status_code=201)

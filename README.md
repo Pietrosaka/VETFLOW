@@ -84,6 +84,19 @@ Backend:
 - `EMERGENT_LLM_KEY` — opcional, para uploads
 - `EMERGENT_PUSH_KEY` — opcional, para notificações
 - `INTEGRATION_PROXY_URL` — opcional
+- `VETFLOW_API_URL` e `VETFLOW_FRONTEND_URL` — URLs públicas da API e do frontend
+- `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`
+- `MICROSOFT_CLIENT_ID` / `MICROSOFT_CLIENT_SECRET`
+- `RESEND_API_KEY` / `RESEND_FROM_EMAIL` — envio dos links de redefinição de senha
+
+Para produção, configure os segredos acima no Render, sem adicioná-los ao frontend ou ao repositório. Cadastre como URIs de redirecionamento OAuth:
+
+- Google: `{VETFLOW_API_URL}/api/auth/oauth/google/callback`
+- Microsoft: `{VETFLOW_API_URL}/api/auth/oauth/microsoft/callback`
+
+O remetente informado em `RESEND_FROM_EMAIL` precisa estar verificado no Resend. A URL pública do frontend deve estar acessível sem a proteção de login da Vercel para que os retornos OAuth e os links de redefinição abram corretamente.
+
+O login social está disponível atualmente na versão web.
 
 Frontend:
 

@@ -1,7 +1,7 @@
 import { storage } from "@/src/utils/storage";
 
 export const TOKEN_KEY = "auth_token";
-const BACKEND_URL = (process.env.EXPO_PUBLIC_BACKEND_URL || "http://localhost:8001").replace(/\/$/, "");
+export const BACKEND_URL = (process.env.EXPO_PUBLIC_BACKEND_URL || "http://localhost:8001").replace(/\/$/, "");
 const BASE = `${BACKEND_URL}/api`;
 
 export async function api<T = any>(path: string, opts: { method?: string; body?: unknown } = {}): Promise<T> {
