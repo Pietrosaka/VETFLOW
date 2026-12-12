@@ -15,6 +15,9 @@ type Settings = {
   whatsapp: string;
   address: string;
   open_hours: string;
+  timezone: string;
+  reminder_window_start: string;
+  reminder_window_end: string;
 };
 
 export default function SettingsPage() {
@@ -26,6 +29,7 @@ export default function SettingsPage() {
   const { preference, setPreference } = useThemePreference();
   const [formValues, setFormValues] = useState({
     clinic_name: "", vet_name: "", phone: "", whatsapp: "", address: "", open_hours: "",
+    timezone: "America/Sao_Paulo", reminder_window_start: "09:00", reminder_window_end: "20:00",
   });
   const [formDirty, setFormDirty] = useState(false);
   const { data, isLoading, isError, refetch } = useQuery({ queryKey: ["settings"], queryFn: () => api<Settings>("/settings") });
@@ -36,6 +40,9 @@ export default function SettingsPage() {
     whatsapp: formatBrazilianPhone(data?.whatsapp ?? ""),
     address: data?.address ?? "",
     open_hours: data?.open_hours ?? "",
+    timezone: data?.timezone ?? "America/Sao_Paulo",
+    reminder_window_start: data?.reminder_window_start ?? "09:00",
+    reminder_window_end: data?.reminder_window_end ?? "20:00",
   };
   const set = (key: keyof typeof formValues, value: string) => {
     setFormDirty(true);
@@ -99,6 +106,26 @@ export default function SettingsPage() {
           <Field label="WhatsApp" value={form.whatsapp} onChangeText={(v) => set("whatsapp", formatBrazilianPhone(v))} inputProps={{ keyboardType: "phone-pad", maxLength: 15, placeholder: "(11) 99999-9999" }} />
           <Field label="Endereço" value={form.address} onChangeText={(v) => set("address", v)} />
           <Field label="Horário de atendimento" value={form.open_hours} onChangeText={(v) => set("open_hours", v)} />
+          <View style={s.reminderSettings}>
+            <Text style={s.groupTitle}>Lembretes por WhatsApp</Text>
+            <Choice
+              label="Fuso horário da clínica"
+              value={form.timezone}
+              options={[
+                { label: "Brasília / São Paulo", value: "America/Sao_Paulo" },
+                { label: "Manaus", value: "America/Manaus" },
+                { label: "Belém", value: "America/Belem" },
+                { label: "Cuiabá", value: "America/Cuiaba" },
+                { label: "Rio Branco", value: "America/Rio_Branco" },
+              ]}
+              onChange={(v) => set("timezone", v)}
+            />
+            <View style={s.windowRow}>
+              <View style={s.windowField}><Field label="Início permitido" value={form.reminder_window_start} onChangeText={(v) => set("reminder_window_start", v)} inputProps={{ placeholder: "09:00", maxLength: 5 }} /></View>
+              <View style={s.windowField}><Field label="Fim permitido" value={form.reminder_window_end} onChangeText={(v) => set("reminder_window_end", v)} inputProps={{ placeholder: "20:00", maxLength: 5 }} /></View>
+            </View>
+            <Text style={s.hint}>Os horários usam o fuso selecionado. Se o lembrete vencer fora desta janela, ele será enviado na próxima abertura, se ainda houver pelo menos 10 horas até a consulta.</Text>
+          </View>
           {!!message && <Text style={message.includes("salvas") ? s.success : s.error}>{message}</Text>}
           <Button label="Salvar configurações" onPress={save} disabled={busy} />
         </>}
@@ -110,6 +137,9 @@ export default function SettingsPage() {
 const useStyles = makeStyles((c) => ({
   form: { padding: 16, gap: 16, paddingBottom: 36 },
   themeCard: { padding: 14, gap: 8, borderRadius: 14, backgroundColor: c.brandTertiary, borderWidth: 1, borderColor: c.border },
+  reminderSettings: { padding: 14, gap: 10, borderRadius: 14, backgroundColor: c.surfaceSecondary, borderWidth: 1, borderColor: c.border },
+  windowRow: { flexDirection: "row", gap: 12 },
+  windowField: { flex: 1 },
   groupTitle: { color: c.onBrandTertiary, fontSize: 16, fontWeight: "700" },
   hint: { color: c.onBrandTertiary, fontSize: 12 },
   error: { color: c.error, padding: 16 },

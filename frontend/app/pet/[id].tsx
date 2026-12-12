@@ -14,8 +14,8 @@ type Pet = { id: string; name: string; tutor_id: string; species: string; breed?
 type ClinicalData = { pet: Pet; tutor?: { name: string }; records: any[]; vaccinations: any[]; treatments: any[]; prescriptions: any[] };
 type ClinicalKind = "record" | "vaccination" | "treatment" | "prescription";
 
-const emptyClinicalForm = () => ({
-  date: dayjs().format("YYYY-MM-DD"),
+const emptyClinicalForm = (date?: string) => ({
+  date: date ? dayjs(date).format("YYYY-MM-DD") : dayjs().format("YYYY-MM-DD"),
   name: "",
   diagnosis: "",
   complaint: "",
@@ -27,7 +27,7 @@ const emptyClinicalForm = () => ({
 });
 
 export default function PetPage() {
-  const { id: rawId, tutorId } = useLocalSearchParams<{ id: string; tutorId?: string }>();
+  const { id: rawId, tutorId, appointmentId, appointmentDate } = useLocalSearchParams<{ id: string; tutorId?: string; appointmentId?: string; appointmentDate?: string }>();
   const id = String(rawId ?? "new");
   const isNew = id === "new";
   const router = useRouter();
@@ -38,8 +38,8 @@ export default function PetPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [clinicalError, setClinicalError] = useState("");
-  const [clinicalKind, setClinicalKind] = useState<ClinicalKind | null>(null);
-  const [clinicalForm, setClinicalForm] = useState(emptyClinicalForm);
+  const [clinicalKind, setClinicalKind] = useState<ClinicalKind | null>(appointmentId ? "record" : null);
+  const [clinicalForm, setClinicalForm] = useState(() => emptyClinicalForm(appointmentDate));
   const [formValues, setFormValues] = useState({ tutor_id: String(tutorId ?? ""), name: "", species: "cao", breed: "", birth_date: "", weight: "", notes: "" });
   const [formDirty, setFormDirty] = useState(false);
   const [showBirthDatePicker, setShowBirthDatePicker] = useState(false);
@@ -122,6 +122,7 @@ export default function PetPage() {
           method: "POST",
           body: {
             pet_id: id,
+            appointment_id: appointmentId || undefined,
             date: clinicalForm.date,
             chief_complaint: clinicalForm.complaint,
             diagnosis: clinicalForm.diagnosis || undefined,

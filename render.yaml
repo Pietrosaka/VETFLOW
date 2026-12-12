@@ -11,3 +11,29 @@ services:
         sync: false
       - key: DB_NAME
         value: vetflow
+      - key: WHATSAPP_VERIFY_TOKEN
+        sync: false
+      - key: WHATSAPP_APP_SECRET
+        sync: false
+  - type: cron
+    name: vetflow-whatsapp-reminders
+    runtime: python
+    rootDir: backend
+    schedule: "*/15 * * * *"
+    buildCommand: pip install -r requirements.txt
+    startCommand: python reminders_job.py
+    envVars:
+      - key: MONGO_URL
+        sync: false
+      - key: DB_NAME
+        value: vetflow
+      - key: WHATSAPP_ACCESS_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: WHATSAPP_API_VERSION
+        value: v22.0
+      - key: WHATSAPP_TEMPLATE_NAME
+        value: vetflow_consulta_lembrete
+      - key: WHATSAPP_TEMPLATE_LANGUAGE
+        value: pt_BR

@@ -2,7 +2,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { useState } from "react";
 import DateTimePicker, { type DateTimePickerEvent } from "@react-native-community/datetimepicker";
-import { ActivityIndicator, FlatList, Modal, Platform, Pressable, RefreshControl, ScrollView, Text, View } from "react-native";
+import { ActivityIndicator, FlatList, Modal, Platform, Pressable, RefreshControl, ScrollView, Text, TextInput, View } from "react-native";
+import { useRouter } from "expo-router";
 
 import { api } from "@/src/api";
 import { BodyText, Button, Card, Choice, Field, Screen, useUiStyles } from "@/src/components/ui";
@@ -13,6 +14,12 @@ const FILTERS = [
   { label: "Agendados", value: "agendado" },
   { label: "Confirmados", value: "confirmado" },
   { label: "Concluídos", value: "concluido" },
+  { label: "Cancelados", value: "cancelado" },
+] as const;
+const PERIODS = [
+  { label: "Dia", value: "day" },
+  { label: "Semana", value: "week" },
+  { label: "Mês", value: "month" },
 ] as const;
 const TYPES = [
   { label: "Consulta", value: "consulta" },
@@ -40,8 +47,13 @@ type Pet = { id: string; name: string };
 export default function Appointments() {
   const s = useStyles();
   const ui = useUiStyles();
+  const router = useRouter();
   const client = useQueryClient();
   const [filter, setFilter] = useState("todos");
+  const [filterDate, setFilterDate] = useState("");
+  const [period, setPeriod] = useState("day");
+  const [search, setSearch] = useState("");
+  const [showFilterDatePicker, setShowFilterDatePicker] = useState(false);
   const [modal, setModal] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -54,11 +66,30 @@ export default function Appointments() {
   const [price, setPrice] = useState("");
   const [notes, setNotes] = useState("");
   const { data: appointments, isLoading, isError, isRefetching, refetch } = useQuery({
-    queryKey: ["appointments"],
-    queryFn: () => api<Appointment[]>("/appointments"),
+    queryKey: ["appointments", filterDate, period, filter, search],
+    queryFn: () => {
+      const selected = dayjs(`${filterDate || dayjs().format("YYYY-MM-DD")}T00:00:00`);
+      let start = selected;
+      let end = selected.add(1, "day");
+      if (period === "week") {
+        start = selected.subtract((selected.day() + 6) % 7, "day");
+        end = start.add(1, "week");
+      } else if (period === "month") {
+        start = selected.startOf("month");
+        end = start.add(1, "month");
+      }
+      const params = new URLSearchParams({
+        from_date: start.toDate().toISOString(),
+        to_date: end.subtract(1, "millisecond").toDate().toISOString(),
+      });
+      if (filter !== "todos") params.set("status", filter);
+      if (search.trim()) params.set("search", search.trim());
+      return api<Appointment[]>(`/appointments?${params.toString()}`);
+    },
+    refetchInterval: 30_000,
   });
   const { data: pets = [] } = useQuery({ queryKey: ["pets", "appointment-picker"], queryFn: () => api<Pet[]>("/pets") });
-  const visibleAppointments = appointments?.filter((item) => filter === "todos" || item.status === filter);
+  const visibleAppointments = appointments;
 
   const formatTime = (value: string) => {
     const digits = value.replace(/\D/g, "").slice(0, 4);
@@ -84,6 +115,10 @@ export default function Appointments() {
   const changeDate = (_event: DateTimePickerEvent, selectedDate?: Date) => {
     setShowDatePicker(Platform.OS === "ios");
     if (selectedDate) setDate(dayjs(selectedDate).format("YYYY-MM-DD"));
+  };
+  const changeFilterDate = (_event: DateTimePickerEvent, selectedDate?: Date) => {
+    setShowFilterDatePicker(Platform.OS === "ios");
+    if (selectedDate) setFilterDate(dayjs(selectedDate).format("YYYY-MM-DD"));
   };
 
   const invalidate = async () => {
@@ -129,35 +164,6 @@ export default function Appointments() {
       setBusy(false);
     }
   };
-  const updateStatus = async (item: Appointment, status: string) => {
-    try {
-      await api(`/appointments/${item.id}`, {
-        method: "PUT",
-        body: {
-          pet_id: item.pet_id,
-          starts_at: item.starts_at,
-          duration_min: item.duration_min,
-          type: item.type,
-          status,
-          location_type: item.location_type,
-          price: item.price,
-          notes: item.notes,
-        },
-      });
-      await invalidate();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Não foi possível atualizar o atendimento.");
-    }
-  };
-  const cancel = async (id: string) => {
-    try {
-      await api(`/appointments/${id}`, { method: "DELETE" });
-      await invalidate();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Não foi possível cancelar o atendimento.");
-    }
-  };
-
   return (
     <Screen>
       <View style={s.header}>
@@ -166,7 +172,7 @@ export default function Appointments() {
           <Text style={s.addText}>+ Agendar</Text>
         </Pressable>
       </View>
-      <View style={s.filters}>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.filters}>
         {FILTERS.map((item) => (
           <Pressable
             key={item.value}
@@ -179,7 +185,40 @@ export default function Appointments() {
             <Text style={[s.filterText, filter === item.value && s.filterTextOn]}>{item.label}</Text>
           </Pressable>
         ))}
+      </ScrollView>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.filters}>
+        {PERIODS.map((item) => (
+          <Pressable key={item.value} accessibilityRole="button" accessibilityState={{ selected: period === item.value }} onPress={() => setPeriod(item.value)} style={[s.period, period === item.value && s.periodOn]}>
+            <Text style={[s.filterText, period === item.value && s.periodTextOn]}>{item.label}</Text>
+          </Pressable>
+        ))}
+      </ScrollView>
+      <View style={s.dateFilter}>
+        {Platform.OS === "web" ? (
+          <input
+            aria-label="Data de referência da agenda"
+            type="date"
+            value={filterDate}
+            onChange={(event) => setFilterDate(event.target.value)}
+            style={{ minHeight: 40, flex: 1, borderRadius: 10, border: "1px solid #E2DDD2", background: "#F4F1EA", padding: "0 12px", color: "#212529", fontSize: 14, boxSizing: "border-box" }}
+          />
+        ) : (
+          <>
+            <Pressable accessibilityRole="button" style={s.dateButton} onPress={() => setShowFilterDatePicker(true)}>
+              <Text style={s.dateText}>{filterDate ? dayjs(filterDate).format("DD/MM/YYYY") : "Data de referência"}</Text>
+            </Pressable>
+            {showFilterDatePicker && <DateTimePicker value={dayjs(filterDate || undefined).toDate()} mode="date" display={Platform.OS === "ios" ? "spinner" : "default"} onChange={changeFilterDate} />}
+          </>
+        )}
+        {!!filterDate && <Pressable accessibilityRole="button" style={s.clearDate} onPress={() => setFilterDate("")}><Text style={s.clearDateText}>Limpar</Text></Pressable>}
       </View>
+      <TextInput
+        accessibilityLabel="Buscar consulta por pet ou tutor"
+        placeholder="Buscar por pet ou tutor"
+        value={search}
+        onChangeText={setSearch}
+        style={s.search}
+      />
       {isLoading ? <ActivityIndicator style={{ marginTop: 40 }} /> : isError ? (
         <Pressable onPress={() => refetch()}><Text style={s.error}>Falha ao carregar agenda. Toque para tentar novamente.</Text></Pressable>
       ) : (
@@ -190,7 +229,7 @@ export default function Appointments() {
           refreshControl={<RefreshControl refreshing={isRefetching} onRefresh={() => { refetch(); }} />}
           ListEmptyComponent={<Text style={s.empty}>Nenhum atendimento nesta lista.</Text>}
           renderItem={({ item }) => (
-            <Card>
+            <Card onPress={() => router.push(`/appointment/${item.id}`)}>
               <View style={s.cardTop}>
                 <View style={{ flex: 1 }}>
                   <Text style={s.pet}>{item.pet_name}</Text>
@@ -199,11 +238,6 @@ export default function Appointments() {
                 <Text style={[s.status, statusStyle(item.status, s)]}>{statusLabel(item.status)}</Text>
               </View>
               <BodyText>{item.type}{item.duration_min ? ` · ${item.duration_min} min` : ""}{item.price ? ` · R$ ${item.price.toFixed(2)}` : ""}</BodyText>
-              <View style={s.actions}>
-                {item.status === "agendado" && <Pressable onPress={() => updateStatus(item, "confirmado")}><Text style={s.action}>Confirmar</Text></Pressable>}
-                {["agendado", "confirmado"].includes(item.status) && <Pressable onPress={() => updateStatus(item, "concluido")}><Text style={s.action}>Concluir</Text></Pressable>}
-                {["agendado", "confirmado"].includes(item.status) && <Pressable onPress={() => cancel(item.id)}><Text style={s.cancel}>Cancelar</Text></Pressable>}
-              </View>
             </Card>
           )}
         />
@@ -271,11 +305,18 @@ const useStyles = makeStyles((c) => ({
   title: { fontSize: 24, fontWeight: "700", color: c.onSurface },
   add: { backgroundColor: c.brandPrimary, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 10 },
   addText: { color: c.onBrandPrimary, fontWeight: "600" },
-  filters: { flexDirection: "row", gap: 6, paddingHorizontal: 16, paddingBottom: 10 },
-  filter: { flex: 1, minHeight: 40, paddingHorizontal: 3, paddingVertical: 9, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: c.surfaceSecondary, borderWidth: 1, borderColor: c.border },
+  filters: { flexDirection: "row", gap: 6, paddingHorizontal: 16, paddingBottom: 8 },
+  filter: { minWidth: 76, minHeight: 40, paddingHorizontal: 10, paddingVertical: 9, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: c.surfaceSecondary, borderWidth: 1, borderColor: c.border },
   filterOn: { backgroundColor: c.brandPrimary, borderColor: c.brandPrimary },
   filterText: { color: c.onSurfaceTertiary, fontSize: 12, textAlign: "center" },
   filterTextOn: { color: c.onBrandPrimary, fontWeight: "700" },
+  period: { minWidth: 70, minHeight: 36, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 999, alignItems: "center", justifyContent: "center", backgroundColor: c.surfaceSecondary, borderWidth: 1, borderColor: c.border },
+  periodOn: { backgroundColor: c.brandTertiary, borderColor: c.brandPrimary },
+  periodTextOn: { color: c.brandPrimary, fontWeight: "700" },
+  dateFilter: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 16, paddingBottom: 8 },
+  search: { marginHorizontal: 16, marginBottom: 8, minHeight: 44, borderRadius: 12, backgroundColor: c.surfaceTertiary, paddingHorizontal: 14, color: c.onSurface, fontSize: 14 },
+  clearDate: { paddingHorizontal: 8, paddingVertical: 10 },
+  clearDateText: { color: c.brandPrimary, fontWeight: "600" },
   list: { padding: 16, gap: 12, paddingBottom: 36 },
   cardTop: { flexDirection: "row", alignItems: "flex-start", gap: 8 },
   pet: { color: c.onSurface, fontWeight: "700", fontSize: 16 },
@@ -284,8 +325,6 @@ const useStyles = makeStyles((c) => ({
   statusConfirmed: { color: c.onInfo, backgroundColor: c.info },
   statusCompleted: { color: c.onSuccess, backgroundColor: c.success },
   statusCancelled: { color: c.onError, backgroundColor: c.error },
-  actions: { flexDirection: "row", gap: 18, marginTop: 6 },
-  action: { color: c.brandPrimary, fontWeight: "600", fontSize: 13 },
   cancel: { color: c.error, fontWeight: "600", fontSize: 14 },
   empty: { color: c.onSurfaceTertiary, textAlign: "center", padding: 24 },
   error: { color: c.error, padding: 16 },

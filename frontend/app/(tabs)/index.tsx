@@ -11,13 +11,14 @@ import { makeStyles, useTheme } from "@/src/theme";
 import { professionalName } from "@/src/utils/name";
 
 const brl = (n: number) => n.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+const statusLabel = (status: string) => ({ agendado: "Agendada", confirmado: "Confirmada", concluido: "Concluída", cancelado: "Cancelada" } as Record<string, string>)[status] ?? status;
 
 export default function Dashboard() {
   const s = useStyles();
   const { colors } = useTheme();
   const router = useRouter();
   const { user, logout } = useAuth();
-  const { data, isLoading, isError, refetch, isRefetching } = useQuery({ queryKey: ["dashboard"], queryFn: () => api("/dashboard") });
+  const { data, isLoading, isError, refetch, isRefetching } = useQuery({ queryKey: ["dashboard"], queryFn: () => api("/dashboard"), refetchInterval: 30_000 });
   const greeting = professionalName(user?.name);
 
   return (
@@ -34,6 +35,7 @@ export default function Dashboard() {
         </View>
         <View style={s.shortcuts}>
           <Pressable onPress={() => router.push("/(tabs)/appointments")} style={s.shortcut}><Text style={s.shortcutText}>+ Agendar consulta</Text></Pressable>
+          <Pressable onPress={() => router.push("/(tabs)/appointments")} style={s.shortcut}><Text style={s.shortcutText}>Abrir agenda</Text></Pressable>
           <Pressable onPress={() => router.push("/(tabs)/more")} style={s.shortcut}><Text style={s.shortcutText}>Ver módulos</Text></Pressable>
         </View>
       </LinearGradient>
@@ -51,16 +53,38 @@ export default function Dashboard() {
               </View>
             ))}
           </View>
+          <View style={s.statusStats}>
+            {[["Agendadas", data.appointment_counts.agendado], ["Confirmadas", data.appointment_counts.confirmado], ["Concluídas", data.appointment_counts.concluido], ["Canceladas", data.appointment_counts.cancelado]].map(([label, count]) => (
+              <View key={String(label)} style={s.statusStat}>
+                <Text style={s.statusCount}>{count}</Text>
+                <Text style={s.statusLabel}>{label}</Text>
+              </View>
+            ))}
+          </View>
+          <Text style={s.h2}>Pendentes de confirmação ({data.pending_confirmation_count})</Text>
           <Text style={s.h2}>Atendimentos de hoje</Text>
           {data.today_appointments.length === 0 && <Text style={s.empty}>Nenhum atendimento marcado pra hoje.</Text>}
           {data.today_appointments.map((a: any) => (
-            <View key={a.id} testID={`appointment-card-${a.id}`} style={s.card}>
+            <Pressable key={a.id} testID={`appointment-card-${a.id}`} accessibilityRole="button" onPress={() => router.push(`/appointment/${a.id}`)} style={s.card}>
               <Text style={s.time}>{dayjs(a.starts_at).format("HH:mm")}</Text>
               <View style={{ flex: 1 }}>
                 <Text style={s.cardT}>{a.pet_name}</Text>
                 <Text style={s.cardS}>{a.tutor_name}</Text>
               </View>
-            </View>
+                <Text style={s.cardS}>{statusLabel(a.status)}</Text>
+            </Pressable>
+          ))}
+          <Text style={s.h2}>Próximas consultas</Text>
+          {data.next_appointments.length === 0 && <Text style={s.empty}>Nenhuma consulta futura.</Text>}
+          {data.next_appointments.map((a: any) => (
+            <Pressable key={a.id} accessibilityRole="button" onPress={() => router.push(`/appointment/${a.id}`)} style={s.card}>
+              <Text style={s.time}>{dayjs(a.starts_at).format("DD/MM HH:mm")}</Text>
+              <View style={{ flex: 1 }}>
+                <Text style={s.cardT}>{a.pet_name}</Text>
+                <Text style={s.cardS}>{a.tutor_name}</Text>
+              </View>
+                <Text style={s.cardS}>{statusLabel(a.status)}</Text>
+            </Pressable>
           ))}
           <Text style={s.h2}>Lembretes pendentes ({data.pending_reminders_count})</Text>
           {data.pending_reminders.length === 0 && <Text style={s.empty}>Tudo em dia.</Text>}
@@ -85,11 +109,15 @@ const useStyles = makeStyles((c) => ({
   eyebrow: { fontSize: 10, fontWeight: "700", letterSpacing: 1.2, color: c.onBrandPrimary, opacity: 0.8, marginBottom: 5 },
   hello: { fontSize: 25, fontWeight: "700", color: c.onBrandPrimary },
   link: { color: c.onBrandPrimary, fontSize: 14, padding: 8 },
-  shortcuts: { flexDirection: "row", gap: 8, marginTop: 18 },
+  shortcuts: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 18 },
   shortcut: { backgroundColor: c.brandTertiary, borderWidth: 1, borderColor: c.brandTertiary, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 9 },
   shortcutText: { color: c.onBrandTertiary, fontSize: 12, fontWeight: "600" },
   body: { padding: 16, gap: 12, paddingBottom: 32 },
   stats: { flexDirection: "row", gap: 8 },
+  statusStats: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  statusStat: { flexGrow: 1, flexBasis: "22%", backgroundColor: c.surfaceSecondary, borderRadius: 12, padding: 10, borderWidth: 1, borderColor: c.border },
+  statusCount: { fontSize: 17, fontWeight: "700", color: c.brandPrimary },
+  statusLabel: { fontSize: 11, color: c.onSurfaceTertiary },
   stat: { flex: 1, backgroundColor: c.surfaceSecondary, borderRadius: 12, padding: 12 },
   statPets: { backgroundColor: c.brandTertiary },
   statRevenue: { backgroundColor: c.info },

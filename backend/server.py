@@ -1,9 +1,11 @@
 # VetFlow — FastAPI backend for a solo veterinary practice (pt-BR)
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import uuid
 from contextlib import suppress
@@ -18,7 +20,7 @@ from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import RedirectResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from pymongo import ASCENDING, IndexModel
 from pymongo.errors import DuplicateKeyError
 from starlette.middleware.cors import CORSMiddleware
@@ -43,6 +45,7 @@ from push import router as push_router, send_push
 from security import create_session, current_user, file_user, hash_password, verify_password
 from seed import seed_demo_data
 from storage_helper import get_object_async, init_storage_safe, put_object_async
+from whatsapp_reminders import normalize_whatsapp_phone
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -76,6 +79,9 @@ INDEXES: dict[str, list[IndexModel]] = {
     "tutors": [
         IndexModel([("owner_id", ASCENDING), ("name", ASCENDING)], name="owner_name"),
     ],
+    "whatsapp_consent_events": [
+        IndexModel([("owner_id", ASCENDING), ("tutor_id", ASCENDING), ("changed_at", ASCENDING)], name="owner_tutor_changed"),
+    ],
     "pets": [
         IndexModel([("owner_id", ASCENDING), ("name", ASCENDING)], name="owner_name"),
         IndexModel([("tutor_id", ASCENDING)], name="tutor_id"),
@@ -83,6 +89,14 @@ INDEXES: dict[str, list[IndexModel]] = {
     "appointments": [
         IndexModel([("owner_id", ASCENDING), ("starts_at", ASCENDING)], name="owner_starts"),
         IndexModel([("pet_id", ASCENDING)], name="pet_id"),
+    ],
+    "whatsapp_reminders": [
+        IndexModel([("appointment_id", ASCENDING)], name="appointment_id", unique=True),
+        IndexModel([("to_phone", ASCENDING), ("state", ASCENDING), ("sent_at", ASCENDING)], name="phone_state_sent"),
+        IndexModel([("message_id", ASCENDING)], name="message_id", unique=True, sparse=True),
+    ],
+    "whatsapp_inbound": [
+        IndexModel([("message_id", ASCENDING)], name="message_id", unique=True),
     ],
     "records": [
         IndexModel([("pet_id", ASCENDING), ("date", -1 if False else ASCENDING)], name="pet_date"),
@@ -621,6 +635,7 @@ async def auth_logout(request: Request, user: dict = Depends(current_user)):
 class TutorBody(BaseModel):
     name: str
     phone: str = ""
+    whatsapp_opt_in: bool = False
     email: str | None = None
     address: Address | None = None
     lat: float | None = None
@@ -649,6 +664,11 @@ async def list_tutors(search: str | None = None, user: dict = Depends(current_us
 async def create_tutor(body: TutorBody, user: dict = Depends(current_user)):
     tutor = TutorDoc(owner_id=user["user_id"], **body.model_dump(exclude_none=True))
     await db.tutors.insert_one(tutor.to_mongo())
+    if tutor.whatsapp_opt_in:
+        await db.whatsapp_consent_events.insert_one({
+            "owner_id": user["user_id"], "tutor_id": tutor.id, "opted_in": True,
+            "changed_at": now_iso(), "source": "tutor_form",
+        })
     return ser(TutorDoc, await db.tutors.find_one({"_id": oid(tutor.id)}))
 
 
@@ -664,17 +684,48 @@ async def get_tutor(tutor_id: str, user: dict = Depends(current_user)):
 @api_router.put("/tutors/{tutor_id}")
 async def update_tutor(tutor_id: str, body: TutorBody, user: dict = Depends(current_user)):
     update = body.model_dump(exclude_none=True)
+    current = await db.tutors.find_one(owner_filter(user, {"_id": oid(tutor_id)}))
+    if not current:
+        raise HTTPException(404, "Tutor não encontrado")
     result = await db.tutors.update_one(owner_filter(user, {"_id": oid(tutor_id)}), {"$set": update})
     if not result.matched_count:
         raise HTTPException(404, "Tutor não encontrado")
+    if bool(current.get("whatsapp_opt_in", False)) != body.whatsapp_opt_in:
+        await db.whatsapp_consent_events.insert_one({
+            "owner_id": user["user_id"], "tutor_id": tutor_id, "opted_in": body.whatsapp_opt_in,
+            "changed_at": now_iso(), "source": "tutor_form",
+        })
     return ser(TutorDoc, await db.tutors.find_one({"_id": oid(tutor_id)}))
+
+
+@api_router.get("/tutors/{tutor_id}/whatsapp-consent")
+async def list_tutor_whatsapp_consent(tutor_id: str, user: dict = Depends(current_user)):
+    tutor = await db.tutors.find_one(owner_filter(user, {"_id": oid(tutor_id)}))
+    if not tutor:
+        raise HTTPException(404, "Tutor não encontrado")
+    events = await db.whatsapp_consent_events.find({
+        "owner_id": user["user_id"], "tutor_id": tutor_id,
+    }).sort("changed_at", -1).limit(50).to_list(50)
+    for event in events:
+        event["id"] = str(event.pop("_id"))
+    return {"opted_in": bool(tutor.get("whatsapp_opt_in", False)), "history": events}
 
 
 @api_router.delete("/tutors/{tutor_id}")
 async def delete_tutor(tutor_id: str, user: dict = Depends(current_user)):
+    tutor = await db.tutors.find_one(owner_filter(user, {"_id": oid(tutor_id)}))
+    if not tutor:
+        raise HTTPException(404, "Tutor não encontrado")
     result = await db.tutors.update_one(owner_filter(user, {"_id": oid(tutor_id)}), {"$set": {"deleted_at": now_iso()}})
     if not result.matched_count:
         raise HTTPException(404, "Tutor não encontrado")
+    if tutor.get("whatsapp_opt_in", False):
+        changed_at = now_iso()
+        await db.tutors.update_one({"_id": tutor["_id"]}, {"$set": {"whatsapp_opt_in": False}})
+        await db.whatsapp_consent_events.insert_one({
+            "owner_id": user["user_id"], "tutor_id": tutor_id, "opted_in": False,
+            "changed_at": changed_at, "source": "tutor_deleted",
+        })
     return {"ok": True}
 
 
@@ -882,10 +933,13 @@ async def ai_pet_summary(pet_id: str, user: dict = Depends(current_user)):
 
 
 # ---------------------------------------------------------- appointments ----
+DEFAULT_APPOINTMENT_DURATION_MIN = 30
+
+
 class AppointmentBody(BaseModel):
     pet_id: str
     starts_at: str
-    duration_min: int | None = None
+    duration_min: int | None = Field(default=None, gt=0)
     type: str = "consulta"
     status: str = "agendado"
     location_type: str = "clinica"
@@ -897,6 +951,61 @@ class AppointmentBody(BaseModel):
     payment_status: str | None = None
 
 
+def appointment_interval(starts_at: str, duration_min: int | None) -> tuple[datetime, datetime]:
+    start = datetime.fromisoformat(starts_at)
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    start = start.astimezone(timezone.utc)
+    duration = duration_min or DEFAULT_APPOINTMENT_DURATION_MIN
+    return start, start + timedelta(minutes=duration)
+
+
+def appointment_intervals_overlap(
+    first_starts_at: str,
+    first_duration_min: int | None,
+    second_starts_at: str,
+    second_duration_min: int | None,
+) -> bool:
+    first_start, first_end = appointment_interval(first_starts_at, first_duration_min)
+    second_start, second_end = appointment_interval(second_starts_at, second_duration_min)
+    return first_start < second_end and second_start < first_end
+
+
+async def ensure_appointment_slot_available(
+    user: dict,
+    starts_at: str,
+    duration_min: int | None,
+    exclude_id: ObjectId | None = None,
+) -> None:
+    appointments = db.appointments.find(owner_filter(user, {"status": {"$in": ["agendado", "confirmado"]}}))
+    async for existing in appointments:
+        if exclude_id is not None and existing["_id"] == exclude_id:
+            continue
+        if appointment_intervals_overlap(
+            starts_at,
+            duration_min,
+            existing["starts_at"],
+            existing.get("duration_min"),
+        ):
+            raise HTTPException(409, "Este horário conflita com outro atendimento agendado ou confirmado")
+
+
+APPOINTMENT_TRANSITIONS = {
+    "agendado": {"confirmado", "cancelado"},
+    "confirmado": {"concluido", "cancelado"},
+    "concluido": set(),
+    "cancelado": set(),
+    "faltou": set(),
+}
+
+
+def validate_appointment_transition(current: str, target: str) -> None:
+    if target not in APPOINTMENT_TRANSITIONS:
+        raise HTTPException(400, "Status de atendimento inválido")
+    if target != current and target not in APPOINTMENT_TRANSITIONS.get(current, set()):
+        raise HTTPException(409, f"Transição de status inválida: {current} → {target}")
+
+
 @api_router.get("/appointments")
 async def list_appointments(
     user: dict = Depends(current_user),
@@ -904,6 +1013,7 @@ async def list_appointments(
     to_date: str | None = None,
     status: str | None = None,
     pet_id: str | None = None,
+    search: str | None = None,
     limit: int = Query(200, ge=1, le=500),
 ):
     query = owner_filter(user)
@@ -916,13 +1026,149 @@ async def list_appointments(
     if pet_id:
         query["pet_id"] = pet_id
     docs = await db.appointments.find(query).sort("starts_at", 1).limit(limit).to_list(limit)
-    return [await join_appointment(a) for a in docs]
+    items = [await join_appointment(a) for a in docs]
+    needle = (search or "").strip().casefold()
+    if needle:
+        items = [
+            item for item in items
+            if needle in item.get("pet_name", "").casefold() or needle in item.get("tutor_name", "").casefold()
+        ]
+    return items
+
+
+@api_router.get("/webhooks/whatsapp")
+async def verify_whatsapp_webhook(request: Request):
+    verify_token = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
+    mode = request.query_params.get("hub.mode")
+    token = request.query_params.get("hub.verify_token", "")
+    challenge = request.query_params.get("hub.challenge", "")
+    if verify_token and mode == "subscribe" and hmac.compare_digest(token, verify_token):
+        return Response(content=challenge, media_type="text/plain")
+    raise HTTPException(403, "Verificação do webhook inválida")
+
+
+@api_router.post("/webhooks/whatsapp")
+async def receive_whatsapp_webhook(request: Request):
+    app_secret = os.getenv("WHATSAPP_APP_SECRET", "")
+    if not app_secret:
+        raise HTTPException(503, "Webhook do WhatsApp ainda não está configurado")
+    raw_body = await request.body()
+    signature = request.headers.get("X-Hub-Signature-256", "")
+    expected_signature = "sha256=" + hmac.new(app_secret.encode(), raw_body, hashlib.sha256).hexdigest()
+    if not signature or not hmac.compare_digest(signature, expected_signature):
+        raise HTTPException(401, "Assinatura do webhook inválida")
+
+    try:
+        payload = json.loads(raw_body)
+    except ValueError:
+        raise HTTPException(400, "Payload inválido")
+
+    for entry in payload.get("entry", []):
+        for change in entry.get("changes", []):
+            value = change.get("value", {})
+            for message in value.get("messages", []):
+                message_id = message.get("id")
+                sender = message.get("from", "")
+                if not message_id or not sender:
+                    continue
+                try:
+                    phone = normalize_whatsapp_phone(sender)
+                except ValueError:
+                    continue
+                try:
+                    await db.whatsapp_inbound.insert_one({
+                        "message_id": message_id,
+                        "from_phone": phone,
+                        "received_at": now_iso(),
+                    })
+                except DuplicateKeyError:
+                    continue
+
+                if message.get("type") == "text":
+                    choice = message.get("text", {}).get("body", "").strip()
+                elif message.get("type") == "interactive":
+                    interactive = message.get("interactive", {})
+                    choice = interactive.get("button_reply", {}).get("id", "") or interactive.get("list_reply", {}).get("id", "")
+                else:
+                    continue
+                if choice not in {"1", "2"}:
+                    continue
+
+                context_id = message.get("context", {}).get("id")
+                reminder = None
+                if context_id:
+                    reminder = await db.whatsapp_reminders.find_one({
+                        "message_id": context_id, "to_phone": phone, "state": "sent",
+                    })
+                if not reminder:
+                    recent = await db.whatsapp_reminders.find({
+                        "to_phone": phone, "state": "sent",
+                    }).sort("sent_at", -1).limit(10).to_list(10)
+                    active = []
+                    for candidate in recent:
+                        if await db.appointments.find_one({
+                            "_id": oid(candidate["appointment_id"]),
+                            "status": {"$in": ["agendado", "confirmado"]},
+                            "starts_at": {"$gte": now_iso()},
+                            "deleted_at": None,
+                        }):
+                            active.append(candidate)
+                    if len(active) == 1:
+                        reminder = active[0]
+                if not reminder:
+                    continue
+
+                appointment_id = oid(reminder["appointment_id"])
+                appointment = await db.appointments.find_one({"_id": appointment_id, "deleted_at": None})
+                if not appointment:
+                    continue
+                current_status = appointment.get("status", "agendado")
+                target_status = "confirmado" if choice == "1" else "cancelado"
+                if target_status == "confirmado" and current_status == "confirmado":
+                    await db.whatsapp_reminders.update_one({"_id": reminder["_id"]}, {"$set": {"state": "responded", "response": choice}})
+                    continue
+                try:
+                    validate_appointment_transition(current_status, target_status)
+                except HTTPException:
+                    continue
+                result = await db.appointments.update_one(
+                    {"_id": appointment_id, "status": current_status, "deleted_at": None},
+                    {"$set": {"status": target_status}},
+                )
+                if result.matched_count:
+                    await db.whatsapp_reminders.update_one(
+                        {"_id": reminder["_id"]},
+                        {"$set": {"state": "responded", "response": choice, "responded_at": now_iso()}},
+                    )
+
+            for delivery in value.get("statuses", []):
+                message_id = delivery.get("id")
+                delivery_status = delivery.get("status")
+                if not message_id or delivery_status not in {"sent", "delivered", "read", "failed"}:
+                    continue
+                update: dict[str, Any] = {
+                    "delivery_status": delivery_status,
+                    "delivery_updated_at": now_iso(),
+                }
+                if delivery_status in {"delivered", "read"}:
+                    update[f"{delivery_status}_at"] = now_iso()
+                if delivery_status == "failed":
+                    update["delivery_error"] = json.dumps(delivery.get("errors", []), ensure_ascii=False)
+                await db.whatsapp_reminders.update_one(
+                    {"message_id": message_id},
+                    {"$set": update},
+                )
+
+    return {"ok": True}
 
 
 @api_router.post("/appointments", status_code=201)
 async def create_appointment(body: AppointmentBody, user: dict = Depends(current_user)):
+    if body.status != "agendado":
+        raise HTTPException(400, "Um novo atendimento deve iniciar como agendado")
     pet = await get_pet_or_404(body.pet_id, user)
     valid_date(body.starts_at, "data/hora")
+    await ensure_appointment_slot_available(user, body.starts_at, body.duration_min)
     appointment = AppointmentDoc(owner_id=user["user_id"], tutor_id=pet["tutor_id"], **body.model_dump(exclude_none=True))
     await db.appointments.insert_one(appointment.to_mongo())
     item = await join_appointment(await db.appointments.find_one({"_id": oid(appointment.id)}))
@@ -949,13 +1195,36 @@ async def get_appointment(appointment_id: str, user: dict = Depends(current_user
     return await join_appointment(a)
 
 
+@api_router.get("/appointments/{appointment_id}/whatsapp-reminders")
+async def list_appointment_whatsapp_reminders(appointment_id: str, user: dict = Depends(current_user)):
+    appointment = await db.appointments.find_one(owner_filter(user, {"_id": oid(appointment_id)}))
+    if not appointment:
+        raise HTTPException(404, "Atendimento não encontrado")
+    history = await db.whatsapp_reminders.find({
+        "appointment_id": appointment_id,
+        "owner_id": user["user_id"],
+    }).sort("attempted_at", -1).limit(20).to_list(20)
+    for item in history:
+        item["id"] = str(item.pop("_id"))
+        item.pop("to_phone", None)
+    return history
+
+
 @api_router.put("/appointments/{appointment_id}")
 async def update_appointment(appointment_id: str, body: AppointmentBody, user: dict = Depends(current_user)):
     current = await db.appointments.find_one(owner_filter(user, {"_id": oid(appointment_id)}))
     if not current:
         raise HTTPException(404, "Atendimento não encontrado")
+    validate_appointment_transition(current.get("status", "agendado"), body.status)
     valid_date(body.starts_at, "data/hora")
-    await db.appointments.update_one({"_id": current["_id"]}, {"$set": body.model_dump(exclude_none=True)})
+    if body.status in {"agendado", "confirmado"}:
+        await ensure_appointment_slot_available(user, body.starts_at, body.duration_min, current["_id"])
+    update_result = await db.appointments.update_one(
+        {"_id": current["_id"], "status": current.get("status", "agendado")},
+        {"$set": body.model_dump(exclude_none=True)},
+    )
+    if not update_result.matched_count:
+        raise HTTPException(409, "O atendimento foi atualizado por outra operação. Recarregue e tente novamente.")
     updated = await db.appointments.find_one({"_id": current["_id"]})
     item = await join_appointment(updated)
 
@@ -987,8 +1256,42 @@ async def update_appointment(appointment_id: str, body: AppointmentBody, user: d
     return item
 
 
+class AppointmentStatusBody(BaseModel):
+    status: str
+
+
+@api_router.patch("/appointments/{appointment_id}/status")
+async def change_appointment_status(appointment_id: str, body: AppointmentStatusBody, user: dict = Depends(current_user)):
+    current = await db.appointments.find_one(owner_filter(user, {"_id": oid(appointment_id)}))
+    if not current:
+        raise HTTPException(404, "Atendimento não encontrado")
+    validate_appointment_transition(current.get("status", "agendado"), body.status)
+    result = await db.appointments.update_one(
+        {"_id": current["_id"], "status": current.get("status", "agendado")},
+        {"$set": {"status": body.status}},
+    )
+    if not result.matched_count:
+        raise HTTPException(409, "O atendimento foi atualizado por outra operação. Recarregue e tente novamente.")
+    updated = await db.appointments.find_one({"_id": current["_id"]})
+    item = await join_appointment(updated)
+    if body.status == "concluido" and current.get("price", 0) > 0:
+        already = await db.finances.find_one({"appointment_id": appointment_id, "deleted_at": None})
+        if not already:
+            finance = FinanceDoc(
+                owner_id=user["user_id"], date=now_iso(), description=f"Atendimento — {item['pet_name']}",
+                amount=current["price"], type="receita", status="pendente", appointment_id=appointment_id,
+                pet_id=current["pet_id"], tutor_id=current["tutor_id"],
+            )
+            await db.finances.insert_one(finance.to_mongo())
+    return item
+
+
 @api_router.delete("/appointments/{appointment_id}")
 async def delete_appointment(appointment_id: str, user: dict = Depends(current_user)):
+    current = await db.appointments.find_one(owner_filter(user, {"_id": oid(appointment_id)}))
+    if not current:
+        raise HTTPException(404, "Atendimento não encontrado")
+    validate_appointment_transition(current.get("status", "agendado"), "cancelado")
     result = await db.appointments.update_one(
         owner_filter(user, {"_id": oid(appointment_id)}),
         {"$set": {"deleted_at": now_iso(), "status": "cancelado"}},
@@ -1016,6 +1319,10 @@ class RecordBody(BaseModel):
 async def create_record(body: RecordBody, user: dict = Depends(current_user)):
     await get_pet_or_404(body.pet_id, user)
     valid_date(body.date, "data")
+    if body.appointment_id:
+        appointment = await db.appointments.find_one(owner_filter(user, {"_id": oid(body.appointment_id), "pet_id": body.pet_id}))
+        if not appointment:
+            raise HTTPException(400, "A consulta informada não pertence a este pet")
     record = MedicalRecordDoc(owner_id=user["user_id"], **body.model_dump(exclude_none=True))
     await db.records.insert_one(record.to_mongo())
     update: dict = {"$set": {"summary": None}}
@@ -1289,6 +1596,7 @@ async def delete_finance(finance_id: str, user: dict = Depends(current_user)):
 @api_router.get("/dashboard")
 async def dashboard(user: dict = Depends(current_user)):
     now_sp = datetime.now(SP_TZ)
+    now = datetime.now(timezone.utc).isoformat()
     day_start = now_sp.replace(hour=0, minute=0, second=0, microsecond=0)
     bounds = day_start.astimezone(timezone.utc).isoformat()
     next_bound = (day_start + timedelta(days=1)).astimezone(timezone.utc).isoformat()
@@ -1297,6 +1605,15 @@ async def dashboard(user: dict = Depends(current_user)):
         owner_filter(user, {"starts_at": {"$gte": bounds, "$lt": next_bound}})
     ).sort("starts_at", 1).to_list(50)
     today_out = [await join_appointment(a) for a in today_apps]
+
+    next_apps = await db.appointments.find(
+        owner_filter(user, {"starts_at": {"$gte": now}, "status": {"$in": ["agendado", "confirmado"]}})
+    ).sort("starts_at", 1).limit(5).to_list(5)
+    next_out = [await join_appointment(a) for a in next_apps]
+    appointment_counts = {
+        status: await db.appointments.count_documents(owner_filter(user, {"status": status}))
+        for status in ("agendado", "confirmado", "concluido", "cancelado")
+    }
 
     reminders = await db.reminders.find(owner_filter(user, {"status": "pendente"})).sort("due_date", 1).to_list(6)
     reminder_count = await db.reminders.count_documents(owner_filter(user, {"status": "pendente"}))
@@ -1313,6 +1630,9 @@ async def dashboard(user: dict = Depends(current_user)):
 
     return {
         "today_appointments": today_out,
+        "next_appointments": next_out,
+        "appointment_counts": appointment_counts,
+        "pending_confirmation_count": appointment_counts["agendado"],
         "pending_reminders": [await join_reminder(r) for r in reminders],
         "pending_reminders_count": reminder_count,
         "stats": {
@@ -1333,6 +1653,26 @@ class SettingsBody(BaseModel):
     whatsapp: str = ""
     address: str = ""
     open_hours: str = ""
+    timezone: str | None = None
+    reminder_window_start: str | None = None
+    reminder_window_end: str | None = None
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: str | None) -> str | None:
+        if value is not None:
+            try:
+                ZoneInfo(value)
+            except Exception as exc:
+                raise ValueError("Fuso horário IANA inválido") from exc
+        return value
+
+    @field_validator("reminder_window_start", "reminder_window_end")
+    @classmethod
+    def validate_reminder_time(cls, value: str | None) -> str | None:
+        if value is not None and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+            raise ValueError("Horário deve estar no formato HH:MM")
+        return value
 
 
 @api_router.get("/settings")
@@ -1348,6 +1688,11 @@ async def get_settings(user: dict = Depends(current_user)):
 @api_router.put("/settings")
 async def update_settings(body: SettingsBody, user: dict = Depends(current_user)):
     update = body.model_dump(exclude_none=True)
+    existing = await db.settings.find_one({"owner_id": user["user_id"]})
+    window_start = update.get("reminder_window_start", (existing or {}).get("reminder_window_start", "09:00"))
+    window_end = update.get("reminder_window_end", (existing or {}).get("reminder_window_end", "20:00"))
+    if window_start == window_end:
+        raise HTTPException(400, "A janela de lembretes não pode ter início e fim iguais")
     update["updated_at"] = now_iso()
     await db.settings.update_one({"owner_id": user["user_id"]}, {"$set": update}, upsert=True)
     return ser(SettingsDoc, await db.settings.find_one({"owner_id": user["user_id"]}))

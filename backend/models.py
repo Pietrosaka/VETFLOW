@@ -55,6 +55,7 @@ class TutorDoc(BaseDocument):
     owner_id: str
     name: str
     phone: str = ""
+    whatsapp_opt_in: bool = False
     email: str | None = None
     address: Address | None = None
     lat: float | None = None
@@ -206,4 +207,7 @@ class SettingsDoc(BaseDocument):
     whatsapp: str = ""
     address: str = ""
     open_hours: str = ""
+    timezone: str = "America/Sao_Paulo"
+    reminder_window_start: str = "09:00"
+    reminder_window_end: str = "20:00"
     updated_at: str = Field(default_factory=now_iso)
