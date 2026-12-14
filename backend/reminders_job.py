@@ -45,7 +45,7 @@ async def send_due_reminders() -> int:
     starts_before = (now + timedelta(hours=26)).isoformat()
     appointments = await db.appointments.find({
         "starts_at": {"$gte": starts_after, "$lt": starts_before},
-        "status": "agendado",
+        "status": {"$in": ["agendado", "confirmado"]},
         "deleted_at": None,
     }).to_list(500)
     sent_count = 0
@@ -94,22 +94,42 @@ async def send_due_reminders() -> int:
                 "state": "sending",
                 "attempted_at": created_at,
             })
+            claim_id = claim.inserted_id
         except DuplicateKeyError:
-            continue
+            # A failed attempt should be retried on the next cron run. The unique
+            # appointment index still prevents duplicate sends after success.
+            retry = await db.whatsapp_reminders.update_one(
+                {"appointment_id": appointment_id, "state": "failed"},
+                {"$set": {
+                    "owner_id": appointment["owner_id"],
+                    "to_phone": phone,
+                    "starts_at": appointment["starts_at"],
+                    "reminder_due_at": due_at.isoformat(),
+                    "timezone": settings.get("timezone", "America/Sao_Paulo"),
+                    "state": "sending",
+                    "attempted_at": created_at,
+                }, "$unset": {"message_id": "", "sent_at": ""}},
+            )
+            if not retry.modified_count:
+                continue
+            existing_claim = await db.whatsapp_reminders.find_one({"appointment_id": appointment_id})
+            if not existing_claim:
+                continue
+            claim_id = existing_claim["_id"]
 
         try:
-            current = await db.appointments.find_one({"_id": appointment["_id"], "status": "agendado", "deleted_at": None})
+            current = await db.appointments.find_one({"_id": appointment["_id"], "status": {"$in": ["agendado", "confirmado"]}, "deleted_at": None})
             if not current:
-                await db.whatsapp_reminders.update_one({"_id": claim.inserted_id}, {"$set": {"state": "skipped"}})
+                await db.whatsapp_reminders.update_one({"_id": claim_id}, {"$set": {"state": "skipped"}})
                 continue
             message_id = await send_appointment_reminder(phone, pet["name"], appointment["starts_at"])
             await db.whatsapp_reminders.update_one(
-                {"_id": claim.inserted_id},
+                {"_id": claim_id},
                 {"$set": {"state": "sent", "message_id": message_id, "sent_at": datetime.now(timezone.utc).isoformat()}},
             )
             sent_count += 1
         except Exception:
-            await db.whatsapp_reminders.update_one({"_id": claim.inserted_id}, {"$set": {"state": "failed"}})
+            await db.whatsapp_reminders.update_one({"_id": claim_id}, {"$set": {"state": "failed"}})
             logger.exception("Falha ao enviar lembrete da consulta %s", appointment_id)
 
     return sent_count

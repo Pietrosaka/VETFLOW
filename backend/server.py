@@ -3,11 +3,14 @@ import asyncio
 import hashlib
 import hmac
 import json
+import io
 import logging
 import os
 import re
 import secrets
 import uuid
+import zipfile
+from xml.sax.saxutils import escape
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -19,7 +22,7 @@ from bson import ObjectId
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from pymongo import ASCENDING, IndexModel
 from pymongo.errors import DuplicateKeyError
@@ -1590,6 +1593,116 @@ async def delete_finance(finance_id: str, user: dict = Depends(current_user)):
     if not result.matched_count:
         raise HTTPException(404, "Lançamento não encontrado")
     return {"ok": True}
+
+
+def _xlsx_column(index: int) -> str:
+    value = ""
+    while index:
+        index, remainder = divmod(index - 1, 26)
+        value = chr(65 + remainder) + value
+    return value
+
+
+def _clinical_xlsx(rows: list[list[str]]) -> bytes:
+    sheet_rows = []
+    for row_number, row in enumerate(rows, 1):
+        cells = []
+        for column, value in enumerate(row, 1):
+            reference = f"{_xlsx_column(column)}{row_number}"
+            safe_value = escape(str(value or ""), {'"': "&quot;", "'": "&apos;"})
+            cells.append(f'<c r="{reference}" t="inlineStr"><is><t xml:space="preserve">{safe_value}</t></is></c>')
+        sheet_rows.append(f'<row r="{row_number}">{"".join(cells)}</row>')
+    worksheet = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<sheetData>{"".join(sheet_rows)}</sheetData></worksheet>'
+    )
+    workbook = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="Relatório clínico" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    )
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '</Types>')
+        archive.writestr("_rels/.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>')
+        archive.writestr("xl/workbook.xml", workbook)
+        archive.writestr("xl/_rels/workbook.xml.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            '</Relationships>')
+        archive.writestr("xl/worksheets/sheet1.xml", worksheet)
+    return output.getvalue()
+
+
+@api_router.get("/reports/clinical.xlsx")
+async def export_clinical_report(
+    from_date: str | None = None,
+    to_date: str | None = None,
+    user: dict = Depends(current_user),
+):
+    for label, value in (("data inicial", from_date), ("data final", to_date)):
+        if value and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            raise HTTPException(400, f"Formato inválido para {label}; use AAAA-MM-DD")
+        if value:
+            try:
+                datetime.strptime(value, "%Y-%m-%d")
+            except ValueError:
+                raise HTTPException(400, f"Data inválida para {label}")
+    if from_date and to_date and from_date > to_date:
+        raise HTTPException(400, "A data inicial deve ser anterior à data final")
+
+    def date_filter(field: str) -> dict:
+        bounds = {}
+        if from_date:
+            bounds["$gte"] = from_date
+        if to_date:
+            bounds["$lt"] = (datetime.fromisoformat(to_date) + timedelta(days=1)).date().isoformat()
+        return {field: bounds} if bounds else {}
+
+    pets = await db.pets.find(owner_filter(user), {"_id": 1, "name": 1, "tutor_id": 1}).to_list(5000)
+    pet_by_id = {str(pet["_id"]): pet for pet in pets}
+    tutors = await db.tutors.find(owner_filter(user), {"_id": 1, "name": 1}).to_list(5000)
+    tutor_by_id = {str(tutor["_id"]): tutor.get("name", "") for tutor in tutors}
+    rows: list[list[str]] = [["Categoria", "Data", "Paciente", "Tutor", "Detalhe", "Diagnóstico / observações", "Situação", "Veterinário"]]
+
+    records = await db.records.find(owner_filter(user, date_filter("date"))).sort("date", 1).limit(10000).to_list(10000)
+    for record in records:
+        pet = pet_by_id.get(record.get("pet_id", ""), {})
+        rows.append(["Prontuário", record.get("date", "")[:10], pet.get("name", ""), tutor_by_id.get(pet.get("tutor_id", ""), ""), record.get("chief_complaint", ""), record.get("diagnosis") or record.get("progress") or record.get("anamnesis") or "", "Registrado", ""])
+
+    vaccinations = await db.vaccinations.find(owner_filter(user, date_filter("applied_date"))).sort("applied_date", 1).limit(10000).to_list(10000)
+    for vaccination in vaccinations:
+        pet = pet_by_id.get(vaccination.get("pet_id", ""), {})
+        rows.append(["Vacina", vaccination.get("applied_date", "")[:10], pet.get("name", ""), tutor_by_id.get(pet.get("tutor_id", ""), ""), vaccination.get("vaccine_name", ""), vaccination.get("notes", ""), "Aplicada", vaccination.get("vet", "") or ""])
+
+    treatments = await db.treatments.find(owner_filter(user, date_filter("start_date"))).sort("start_date", 1).limit(10000).to_list(10000)
+    for treatment in treatments:
+        pet = pet_by_id.get(treatment.get("pet_id", ""), {})
+        medications = ", ".join(m.get("name", "") for m in treatment.get("medications", []) if m.get("name"))
+        rows.append(["Tratamento", treatment.get("start_date", "")[:10], pet.get("name", ""), tutor_by_id.get(pet.get("tutor_id", ""), ""), treatment.get("name", ""), treatment.get("diagnosis") or treatment.get("notes") or medications, treatment.get("status", ""), ""])
+
+    appointments = await db.appointments.find(owner_filter(user, date_filter("starts_at"))).sort("starts_at", 1).limit(10000).to_list(10000)
+    for appointment in appointments:
+        pet = pet_by_id.get(appointment.get("pet_id", ""), {})
+        rows.append(["Atendimento", appointment.get("starts_at", "")[:10], pet.get("name", ""), tutor_by_id.get(pet.get("tutor_id", ""), ""), appointment.get("type", ""), appointment.get("notes", ""), appointment.get("status", ""), ""])
+
+    content = _clinical_xlsx(rows)
+    return StreamingResponse(
+        iter([content]),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="vetflow-relatorio-clinico.xlsx"'},
+    )
 
 
 # --------------------------------------------- dashboard + admin settings ----
