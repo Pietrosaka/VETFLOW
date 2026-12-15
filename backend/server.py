@@ -6,20 +6,23 @@ import json
 import logging
 import os
 import re
+import time
 import secrets
 import uuid
+import zipfile
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
+from xml.sax.saxutils import escape
 
 import httpx
 from bson import ObjectId
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from pymongo import ASCENDING, IndexModel
 from pymongo.errors import DuplicateKeyError
@@ -536,11 +539,36 @@ async def auth_oauth_exchange(body: OAuthTicketBody):
     return {"session_token": await create_session(ticket["user_id"]), "user": user_doc}
 
 
+_RATE_BUCKETS: dict[str, list[float]] = {}
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def enforce_rate_limit(key: str, limit: int, window_seconds: int) -> None:
+    """Limite simples em memória (por processo). Protege contra tentativa em massa de senha."""
+    now = time.monotonic()
+    hits = [t for t in _RATE_BUCKETS.get(key, []) if now - t < window_seconds]
+    if len(hits) >= limit:
+        _RATE_BUCKETS[key] = hits
+        raise HTTPException(429, "Muitas tentativas. Aguarde alguns minutos e tente novamente.")
+    hits.append(now)
+    _RATE_BUCKETS[key] = hits
+    if len(_RATE_BUCKETS) > 5000:
+        for stale in [k for k, v in _RATE_BUCKETS.items() if not v or now - v[-1] >= window_seconds]:
+            _RATE_BUCKETS.pop(stale, None)
+
+
 @api_router.post("/auth/register", status_code=201)
-async def auth_register(body: EmailRegisterBody):
+async def auth_register(body: EmailRegisterBody, request: Request):
+    enforce_rate_limit(f"register:{_client_ip(request)}", limit=10, window_seconds=3600)
     email = body.email.strip().lower()
-    if len(body.password) < 6:
-        raise HTTPException(400, "A senha precisa ter pelo menos 6 caracteres")
+    if len(body.password) < 8:
+        raise HTTPException(400, "A senha precisa ter pelo menos 8 caracteres")
     if await db.users.find_one({"email": email}):
         raise HTTPException(409, "Este e-mail já possui conta. Faça login.")
     user = UserDoc(
@@ -558,8 +586,9 @@ async def auth_register(body: EmailRegisterBody):
 
 
 @api_router.post("/auth/login")
-async def auth_login(body: EmailLoginBody):
+async def auth_login(body: EmailLoginBody, request: Request):
     email = body.email.strip().lower()
+    enforce_rate_limit(f"login:{_client_ip(request)}:{email}", limit=10, window_seconds=900)
     user_doc = await db.users.find_one({"email": email})
     if not user_doc or not verify_password(body.password, user_doc.get("password_hash")):
         raise HTTPException(401, "E-mail ou senha incorretos")
@@ -647,7 +676,7 @@ class TutorBody(BaseModel):
 async def list_tutors(search: str | None = None, user: dict = Depends(current_user)):
     query = owner_filter(user)
     if search:
-        query["name"] = {"$regex": search.strip(), "$options": "i"}
+        query["name"] = {"$regex": re.escape(search.strip()), "$options": "i"}
     docs = await db.tutors.find(query).sort("name", 1).to_list(500)
     pet_counts: dict[str, int] = {}
     async for p in db.pets.find(owner_filter(user), {"tutor_id": 1}):
@@ -754,7 +783,7 @@ class MediaBody(BaseModel):
 async def list_pets(search: str | None = None, species: str | None = None, user: dict = Depends(current_user)):
     query = owner_filter(user)
     if search:
-        query["name"] = {"$regex": search.strip(), "$options": "i"}
+        query["name"] = {"$regex": re.escape(search.strip()), "$options": "i"}
     if species and species != "todos":
         query["species"] = species
     pets = await db.pets.find(query).sort("name", 1).to_list(500)
@@ -1592,6 +1621,141 @@ async def delete_finance(finance_id: str, user: dict = Depends(current_user)):
     return {"ok": True}
 
 
+def _xlsx_column(index: int) -> str:
+    value = ""
+    while index:
+        index, remainder = divmod(index - 1, 26)
+        value = chr(65 + remainder) + value
+    return value
+
+
+def _clinical_xlsx(rows: list[list[str]]) -> bytes:
+    sheet_rows = []
+    for row_number, row in enumerate(rows, 1):
+        cells = []
+        for column, value in enumerate(row, 1):
+            reference = f"{_xlsx_column(column)}{row_number}"
+            safe_value = escape(str(value or ""), {'"': "&quot;", "'": "&apos;"})
+            cells.append(f'<c r="{reference}" t="inlineStr"><is><t xml:space="preserve">{safe_value}</t></is></c>')
+        sheet_rows.append(f'<row r="{row_number}">{"".join(cells)}</row>')
+    worksheet = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<sheetData>{"".join(sheet_rows)}</sheetData></worksheet>'
+    )
+    workbook = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="Relatório clínico" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    )
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '</Types>')
+        archive.writestr("_rels/.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>')
+        archive.writestr("xl/workbook.xml", workbook)
+        archive.writestr("xl/_rels/workbook.xml.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            '</Relationships>')
+        archive.writestr("xl/worksheets/sheet1.xml", worksheet)
+    return output.getvalue()
+
+
+@api_router.get("/reports/clinical.xlsx")
+async def export_clinical_report(
+    from_date: str | None = None,
+    to_date: str | None = None,
+    user: dict = Depends(current_user),
+):
+    for label, value in (("data inicial", from_date), ("data final", to_date)):
+        if value and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            raise HTTPException(400, f"Formato inválido para {label}; use AAAA-MM-DD")
+        if value:
+            try:
+                datetime.strptime(value, "%Y-%m-%d")
+            except ValueError:
+                raise HTTPException(400, f"Data inválida para {label}")
+    if from_date and to_date and from_date > to_date:
+        raise HTTPException(400, "A data inicial deve ser anterior à data final")
+
+    settings_doc = await db.settings.find_one({"owner_id": user["user_id"]}) or {}
+    try:
+        clinic_tz = ZoneInfo(settings_doc.get("timezone") or "America/Sao_Paulo")
+    except Exception:
+        clinic_tz = SP_TZ
+
+    def date_filter(field: str) -> dict:
+        bounds = {}
+        if from_date:
+            bounds["$gte"] = from_date
+        if to_date:
+            bounds["$lt"] = (datetime.fromisoformat(to_date) + timedelta(days=1)).date().isoformat()
+        return {field: bounds} if bounds else {}
+
+    def appointment_date_filter() -> dict:
+        # starts_at é guardado em UTC: os limites do dia precisam ser os do fuso da clínica.
+        bounds = {}
+        if from_date:
+            bounds["$gte"] = datetime.fromisoformat(from_date).replace(tzinfo=clinic_tz).astimezone(timezone.utc).isoformat()
+        if to_date:
+            next_day = datetime.fromisoformat(to_date).replace(tzinfo=clinic_tz) + timedelta(days=1)
+            bounds["$lt"] = next_day.astimezone(timezone.utc).isoformat()
+        return {"starts_at": bounds} if bounds else {}
+
+    def local_day(iso_value: str) -> str:
+        try:
+            dt = datetime.fromisoformat(iso_value)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(clinic_tz).date().isoformat()
+        except (TypeError, ValueError):
+            return (iso_value or "")[:10]
+
+    pets = await db.pets.find(owner_filter(user), {"_id": 1, "name": 1, "tutor_id": 1}).to_list(5000)
+    pet_by_id = {str(pet["_id"]): pet for pet in pets}
+    tutors = await db.tutors.find(owner_filter(user), {"_id": 1, "name": 1}).to_list(5000)
+    tutor_by_id = {str(tutor["_id"]): tutor.get("name", "") for tutor in tutors}
+    rows: list[list[str]] = [["Categoria", "Data", "Paciente", "Tutor", "Detalhe", "Diagnóstico / observações", "Situação", "Veterinário"]]
+
+    records = await db.records.find(owner_filter(user, date_filter("date"))).sort("date", 1).limit(10000).to_list(10000)
+    for record in records:
+        pet = pet_by_id.get(record.get("pet_id", ""), {})
+        rows.append(["Prontuário", record.get("date", "")[:10], pet.get("name", ""), tutor_by_id.get(pet.get("tutor_id", ""), ""), record.get("chief_complaint", ""), record.get("diagnosis") or record.get("progress") or record.get("anamnesis") or "", "Registrado", ""])
+
+    vaccinations = await db.vaccinations.find(owner_filter(user, date_filter("applied_date"))).sort("applied_date", 1).limit(10000).to_list(10000)
+    for vaccination in vaccinations:
+        pet = pet_by_id.get(vaccination.get("pet_id", ""), {})
+        rows.append(["Vacina", vaccination.get("applied_date", "")[:10], pet.get("name", ""), tutor_by_id.get(pet.get("tutor_id", ""), ""), vaccination.get("vaccine_name", ""), vaccination.get("notes", ""), "Aplicada", vaccination.get("vet", "") or ""])
+
+    treatments = await db.treatments.find(owner_filter(user, date_filter("start_date"))).sort("start_date", 1).limit(10000).to_list(10000)
+    for treatment in treatments:
+        pet = pet_by_id.get(treatment.get("pet_id", ""), {})
+        medications = ", ".join(m.get("name", "") for m in treatment.get("medications", []) if m.get("name"))
+        rows.append(["Tratamento", treatment.get("start_date", "")[:10], pet.get("name", ""), tutor_by_id.get(pet.get("tutor_id", ""), ""), treatment.get("name", ""), treatment.get("diagnosis") or treatment.get("notes") or medications, treatment.get("status", ""), ""])
+
+    appointments = await db.appointments.find(owner_filter(user, appointment_date_filter())).sort("starts_at", 1).limit(10000).to_list(10000)
+    for appointment in appointments:
+        pet = pet_by_id.get(appointment.get("pet_id", ""), {})
+        rows.append(["Atendimento", local_day(appointment.get("starts_at", "")), pet.get("name", ""), tutor_by_id.get(pet.get("tutor_id", ""), ""), appointment.get("type", ""), appointment.get("notes", ""), appointment.get("status", ""), ""])
+
+    content = _clinical_xlsx(rows)
+    return StreamingResponse(
+        iter([content]),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="vetflow-relatorio-clinico.xlsx"'},
+    )
+
+
 # --------------------------------------------- dashboard + admin settings ----
 @api_router.get("/dashboard")
 async def dashboard(user: dict = Depends(current_user)):
@@ -1765,7 +1929,9 @@ async def get_file(file_path: str, request: Request):
     if not user:
         raise HTTPException(401, "Não autenticado")
     media = await db.media.find_one({"path": file_path})
-    if media and media.get("owner_id") != user["user_id"]:
+    if not media:
+        raise HTTPException(404, "Arquivo não encontrado")
+    if media.get("owner_id") != user["user_id"]:
         raise HTTPException(403, "Sem permissão")
     try:
         content, content_type = await get_object_async(file_path)
@@ -1776,10 +1942,12 @@ async def get_file(file_path: str, request: Request):
 
 # ------------------------------------------------------------------ boot ----
 app.include_router(api_router)
+_cors_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if o.strip()] or ["*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=["*"],
+    # A API usa Bearer token (sem cookie cross-site): credenciais só com origens explícitas.
+    allow_credentials=_cors_origins != ["*"],
+    allow_origins=_cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -1791,10 +1959,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(level
 async def on_startup():
     app.state.index_task = asyncio.create_task(ensure_indexes())
     init_storage_safe()
-    try:
-        await seed_demo_data()
-    except Exception as exc:
-        logger.error("Seed failed: %s", exc)
+    if os.getenv("SEED_DEMO", "true").strip().lower() in {"1", "true", "yes", "sim"}:
+        try:
+            await seed_demo_data()
+        except Exception as exc:
+            logger.error("Seed failed: %s", exc)
 
 
 @app.on_event("shutdown")
