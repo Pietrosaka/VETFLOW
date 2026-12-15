@@ -24,7 +24,7 @@ jobs:
         run: python -m compileall -q .
       - name: Run backend tests
         working-directory: backend
-        run: pytest -q
+        run: PYTHONPATH=. pytest -q
 
   frontend:
     runs-on: ubuntu-latest
