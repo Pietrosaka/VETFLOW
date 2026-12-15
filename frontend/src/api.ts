@@ -1,7 +1,11 @@
 import { storage } from "@/src/utils/storage";
 
 export const TOKEN_KEY = "auth_token";
-export const BACKEND_URL = (process.env.EXPO_PUBLIC_BACKEND_URL || "http://localhost:8001").replace(/\/$/, "");
+const DEFAULT_BACKEND_URL =
+  process.env.NODE_ENV === "production"
+    ? "https://vetflow-api-glcu.onrender.com"
+    : "http://localhost:8001";
+export const BACKEND_URL = (process.env.EXPO_PUBLIC_BACKEND_URL || DEFAULT_BACKEND_URL).replace(/\/$/, "");
 const BASE = `${BACKEND_URL}/api`;
 
 export async function api<T = any>(path: string, opts: { method?: string; body?: unknown } = {}): Promise<T> {
