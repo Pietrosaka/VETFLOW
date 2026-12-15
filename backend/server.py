@@ -361,9 +361,10 @@ async def auth_reset_password(body: ResetPasswordBody):
     if not token_record or _expired(token_record):
         raise HTTPException(400, "Link inválido ou expirado. Solicite uma nova redefinição.")
 
+    password_hash = await run_in_threadpool(hash_password, body.password)
     result = await db.users.update_one(
         {"user_id": token_record["user_id"]},
-        {"$set": {"password_hash": hash_password(body.password)}},
+        {"$set": {"password_hash": password_hash}},
     )
     if result.matched_count != 1:
         raise HTTPException(400, "Link inválido ou expirado. Solicite uma nova redefinição.")
@@ -571,11 +572,12 @@ async def auth_register(body: EmailRegisterBody, request: Request):
         raise HTTPException(400, "A senha precisa ter pelo menos 8 caracteres")
     if await db.users.find_one({"email": email}):
         raise HTTPException(409, "Este e-mail já possui conta. Faça login.")
+    password_hash = await run_in_threadpool(hash_password, body.password)
     user = UserDoc(
         user_id=f"user_{uuid.uuid4().hex[:12]}",
         email=email,
         name=body.name.strip() or "Veterinário(a)",
-        password_hash=hash_password(body.password),
+        password_hash=password_hash,
         role="vet",
     )
     await db.users.insert_one(user.to_mongo())
@@ -590,7 +592,10 @@ async def auth_login(body: EmailLoginBody, request: Request):
     email = body.email.strip().lower()
     enforce_rate_limit(f"login:{_client_ip(request)}:{email}", limit=10, window_seconds=900)
     user_doc = await db.users.find_one({"email": email})
-    if not user_doc or not verify_password(body.password, user_doc.get("password_hash")):
+    password_valid = await run_in_threadpool(
+        verify_password, body.password, user_doc.get("password_hash") if user_doc else None
+    )
+    if not user_doc or not password_valid:
         raise HTTPException(401, "E-mail ou senha incorretos")
     token = await create_session(user_doc["user_id"])
     user = UserDoc.from_mongo(user_doc)
@@ -1959,7 +1964,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(level
 async def on_startup():
     app.state.index_task = asyncio.create_task(ensure_indexes())
     init_storage_safe()
-    if os.getenv("SEED_DEMO", "true").strip().lower() in {"1", "true", "yes", "sim"}:
+    if os.getenv("SEED_DEMO", "false").strip().lower() in {"1", "true", "yes", "sim"}:
         try:
             await seed_demo_data()
         except Exception as exc:
