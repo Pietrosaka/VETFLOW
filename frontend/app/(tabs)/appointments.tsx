@@ -166,6 +166,7 @@ export default function Appointments() {
   };
   return (
     <Screen>
+      <View style={s.desktopContent}>
       <View style={s.header}>
         <Text style={s.title}>Agenda</Text>
         <Pressable testID="appointment-create-button" style={s.add} onPress={() => { setError(""); setModal(true); }}>
@@ -223,6 +224,7 @@ export default function Appointments() {
         <Pressable onPress={() => refetch()}><Text style={s.error}>Falha ao carregar agenda. Toque para tentar novamente.</Text></Pressable>
       ) : (
         <FlatList
+          style={s.appointmentList}
           data={visibleAppointments}
           keyExtractor={(item) => item.id}
           contentContainerStyle={s.list}
@@ -296,12 +298,14 @@ export default function Appointments() {
           </ScrollView>
         </View>
       </Modal>
+      </View>
     </Screen>
   );
 }
 
 const useStyles = makeStyles((c) => ({
-  header: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingHorizontal: 16, paddingVertical: 12 },
+  desktopContent: { flex: 1, width: "100%", maxWidth: 1440, minWidth: 0, alignSelf: "center" },
+  header: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingHorizontal: 16, paddingVertical: 12, minWidth: 0 },
   title: { fontSize: 24, fontWeight: "700", color: c.onSurface },
   add: { backgroundColor: c.brandPrimary, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 10 },
   addText: { color: c.onBrandPrimary, fontWeight: "600" },
@@ -313,11 +317,12 @@ const useStyles = makeStyles((c) => ({
   period: { minWidth: 70, minHeight: 36, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 999, alignItems: "center", justifyContent: "center", backgroundColor: c.surfaceSecondary, borderWidth: 1, borderColor: c.border },
   periodOn: { backgroundColor: c.brandTertiary, borderColor: c.brandPrimary },
   periodTextOn: { color: c.brandPrimary, fontWeight: "700" },
-  dateFilter: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 16, paddingBottom: 8 },
+  dateFilter: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8, paddingHorizontal: 16, paddingBottom: 8 },
   search: { marginHorizontal: 16, marginBottom: 8, minHeight: 44, borderRadius: 12, backgroundColor: c.surfaceTertiary, paddingHorizontal: 14, color: c.onSurface, fontSize: 14 },
   clearDate: { paddingHorizontal: 8, paddingVertical: 10 },
   clearDateText: { color: c.brandPrimary, fontWeight: "600" },
-  list: { padding: 16, gap: 12, paddingBottom: 36 },
+  appointmentList: { flex: 1, minHeight: 0, width: "100%" },
+  list: { padding: 16, gap: 12, paddingBottom: 36, width: "100%", maxWidth: 1440, alignSelf: "center" },
   cardTop: { flexDirection: "row", alignItems: "flex-start", gap: 8 },
   pet: { color: c.onSurface, fontWeight: "700", fontSize: 16 },
   status: { overflow: "hidden", borderRadius: 999, paddingHorizontal: 9, paddingVertical: 5, fontSize: 11, fontWeight: "700" },
