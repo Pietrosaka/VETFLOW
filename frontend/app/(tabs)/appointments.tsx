@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { useState } from "react";
 import DateTimePicker, { type DateTimePickerEvent } from "@react-native-community/datetimepicker";
-import { ActivityIndicator, FlatList, Modal, Platform, Pressable, RefreshControl, ScrollView, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, FlatList, Modal, Platform, Pressable, RefreshControl, ScrollView, Text, TextInput, View, useWindowDimensions } from "react-native";
 import { useRouter } from "expo-router";
 
 import { api } from "@/src/api";
@@ -47,6 +47,8 @@ type Pet = { id: string; name: string };
 export default function Appointments() {
   const s = useStyles();
   const ui = useUiStyles();
+  const { width } = useWindowDimensions();
+  const compactLayout = width < 900;
   const router = useRouter();
   const client = useQueryClient();
   const [filter, setFilter] = useState("todos");
@@ -173,28 +175,56 @@ export default function Appointments() {
           <Text style={s.addText}>+ Agendar</Text>
         </Pressable>
       </View>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.filters}>
-        {FILTERS.map((item) => (
-          <Pressable
-            key={item.value}
-            accessibilityRole="button"
-            accessibilityState={{ selected: filter === item.value }}
-            testID={`appointment-filter-${item.value}`}
-            onPress={() => setFilter(item.value)}
-            style={[s.filter, filter === item.value && s.filterOn]}
-          >
-            <Text style={[s.filterText, filter === item.value && s.filterTextOn]}>{item.label}</Text>
-          </Pressable>
-        ))}
-      </ScrollView>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.filters}>
-        {PERIODS.map((item) => (
-          <Pressable key={item.value} accessibilityRole="button" accessibilityState={{ selected: period === item.value }} onPress={() => setPeriod(item.value)} style={[s.period, period === item.value && s.periodOn]}>
-            <Text style={[s.filterText, period === item.value && s.periodTextOn]}>{item.label}</Text>
-          </Pressable>
-        ))}
-      </ScrollView>
-      <View style={s.dateFilter}>
+      {compactLayout ? (
+        <View style={s.mobileFilters}>
+          {FILTERS.map((item) => (
+            <Pressable
+              key={item.value}
+              accessibilityRole="button"
+              accessibilityState={{ selected: filter === item.value }}
+              testID={`appointment-filter-${item.value}`}
+              onPress={() => setFilter(item.value)}
+              style={[s.filter, s.mobileFilter, filter === item.value && s.filterOn]}
+            >
+              <Text style={[s.filterText, filter === item.value && s.filterTextOn]}>{item.label}</Text>
+            </Pressable>
+          ))}
+        </View>
+      ) : (
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.filters}>
+          {FILTERS.map((item) => (
+            <Pressable
+              key={item.value}
+              accessibilityRole="button"
+              accessibilityState={{ selected: filter === item.value }}
+              testID={`appointment-filter-${item.value}`}
+              onPress={() => setFilter(item.value)}
+              style={[s.filter, filter === item.value && s.filterOn]}
+            >
+              <Text style={[s.filterText, filter === item.value && s.filterTextOn]}>{item.label}</Text>
+            </Pressable>
+          ))}
+        </ScrollView>
+      )}
+      {compactLayout ? (
+        <View style={s.mobilePeriods}>
+          {PERIODS.map((item) => (
+            <Pressable key={item.value} accessibilityRole="button" accessibilityState={{ selected: period === item.value }} onPress={() => setPeriod(item.value)} style={[s.period, s.mobilePeriod, period === item.value && s.periodOn]}>
+              <Text style={[s.filterText, period === item.value && s.periodTextOn]}>{item.label}</Text>
+            </Pressable>
+          ))}
+        </View>
+      ) : (
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.filters}>
+          {PERIODS.map((item) => (
+            <Pressable key={item.value} accessibilityRole="button" accessibilityState={{ selected: period === item.value }} onPress={() => setPeriod(item.value)} style={[s.period, period === item.value && s.periodOn]}>
+              <Text style={[s.filterText, period === item.value && s.periodTextOn]}>{item.label}</Text>
+            </Pressable>
+          ))}
+        </ScrollView>
+      )}
+      <View style={[s.dateFilter, compactLayout && s.mobileDateFilter]}>
+        {compactLayout && <Text style={s.dateLabel}>Data de referência</Text>}
         {Platform.OS === "web" ? (
           <input
             aria-label="Data de referência da agenda"
@@ -310,14 +340,20 @@ const useStyles = makeStyles((c) => ({
   add: { backgroundColor: c.brandPrimary, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 10 },
   addText: { color: c.onBrandPrimary, fontWeight: "600" },
   filters: { flexDirection: "row", gap: 6, paddingHorizontal: 16, paddingBottom: 8 },
+  mobileFilters: { flexDirection: "row", flexWrap: "wrap", gap: 8, paddingHorizontal: 16, paddingBottom: 10, alignItems: "stretch" },
+  mobileFilter: { flexGrow: 1, flexBasis: "28%", minWidth: 0, minHeight: 44, paddingHorizontal: 6, paddingVertical: 10 },
   filter: { minWidth: 76, minHeight: 40, paddingHorizontal: 10, paddingVertical: 9, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: c.surfaceSecondary, borderWidth: 1, borderColor: c.border },
   filterOn: { backgroundColor: c.brandPrimary, borderColor: c.brandPrimary },
   filterText: { color: c.onSurfaceTertiary, fontSize: 12, textAlign: "center" },
   filterTextOn: { color: c.onBrandPrimary, fontWeight: "700" },
   period: { minWidth: 70, minHeight: 36, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 999, alignItems: "center", justifyContent: "center", backgroundColor: c.surfaceSecondary, borderWidth: 1, borderColor: c.border },
+  mobilePeriods: { flexDirection: "row", gap: 8, paddingHorizontal: 16, paddingBottom: 10 },
+  mobilePeriod: { flex: 1, minWidth: 0, minHeight: 42, paddingHorizontal: 8, paddingVertical: 9 },
   periodOn: { backgroundColor: c.brandTertiary, borderColor: c.brandPrimary },
   periodTextOn: { color: c.brandPrimary, fontWeight: "700" },
   dateFilter: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8, paddingHorizontal: 16, paddingBottom: 8 },
+  mobileDateFilter: { flexDirection: "column", alignItems: "stretch", gap: 6, paddingBottom: 10 },
+  dateLabel: { color: c.onSurfaceTertiary, fontSize: 12, fontWeight: "600" },
   search: { marginHorizontal: 16, marginBottom: 8, minHeight: 44, borderRadius: 12, backgroundColor: c.surfaceTertiary, paddingHorizontal: 14, color: c.onSurface, fontSize: 14 },
   clearDate: { paddingHorizontal: 8, paddingVertical: 10 },
   clearDateText: { color: c.brandPrimary, fontWeight: "600" },
