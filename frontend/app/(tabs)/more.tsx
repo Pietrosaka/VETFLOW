@@ -6,6 +6,7 @@ import { makeStyles } from "@/src/theme";
 
 const LINKS = [
   { title: "Lembretes", description: "Acompanhe vacinas, retornos e tarefas.", route: "/reminders" },
+  { title: "Relatórios clínicos", description: "Exporte atendimentos, prontuários, vacinas e tratamentos para Excel.", route: "/reports" },
   { title: "Financeiro", description: "Receitas, despesas e pagamentos.", route: "/finance" },
   { title: "Configurações da clínica", description: "Dados e preferências da clínica.", route: "/settings" },
 ] as const;

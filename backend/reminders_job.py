@@ -60,7 +60,7 @@ async def send_due_reminders() -> int:
     starts_before = (now + timedelta(hours=26)).isoformat()
     appointments = await db.appointments.find({
         "starts_at": {"$gte": starts_after, "$lt": starts_before},
-        "status": "agendado",
+        "status": {"$in": ["agendado", "confirmado"]},
         "deleted_at": None,
     }).to_list(500)
     sent_count = 0
@@ -134,7 +134,7 @@ async def send_due_reminders() -> int:
             claim_id = existing_claim["_id"]
 
         try:
-            current = await db.appointments.find_one({"_id": appointment["_id"], "status": "agendado", "deleted_at": None})
+            current = await db.appointments.find_one({"_id": appointment["_id"], "status": {"$in": ["agendado", "confirmado"]}, "deleted_at": None})
             if not current:
                 await db.whatsapp_reminders.update_one({"_id": claim_id}, {"$set": {"state": "skipped"}})
                 continue
