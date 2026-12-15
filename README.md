@@ -58,7 +58,7 @@ Não use `localhost` no celular.
 
 ## Conta demo
 
-A API cria dados demonstrativos no primeiro início:
+Para ambiente local, mantenha `SEED_DEMO=true` no `backend/.env` para criar dados demonstrativos no primeiro início. Em produção, use `SEED_DEMO=false` (padrão seguro):
 
 - Email: `vet@vetflow.com.br`
 - Senha: `VetFlow@123`
