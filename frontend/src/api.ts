@@ -18,3 +18,23 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
   if (!res.ok) throw new Error(data?.detail ?? "Algo deu errado. Tente de novo.");
   return data as T;
 }
+
+export async function apiDownload(path: string, filename: string): Promise<void> {
+  const token = await storage.secureGet(TOKEN_KEY, "");
+  const res = await fetch(`${BASE}${path}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => null);
+    throw new Error(data?.detail ?? "Não foi possível exportar o relatório.");
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
